@@ -708,6 +708,88 @@ class TestModelCompatibilityValidation:
         with pytest.raises(TypeError, match="model type mismatch"):
             _expand_with_template_weights(current, template)
 
+    @pytest.mark.parametrize("mab_kind", ["smab", "cmab"])
+    @pytest.mark.parametrize(
+        "src_spec,tgt_spec",
+        [
+            (("q1",), ("q1", "a1")),
+            (("q1", "a1"), ("q1",)),
+            (("a1",), ("a1", "q1")),
+            (("q1",), ("a1",)),
+        ],
+    )
+    def test_mixed_quantitative_and_standard_arm_transitions(
+        self,
+        mab_kind: str,
+        src_spec: Tuple[str, ...],
+        tgt_spec: Tuple[str, ...],
+    ) -> None:
+        """Adding, removing, or replacing standard/quantitative arms succeeds when overlapping arms keep their type."""
+
+        def _make_mab(spec: Tuple[str, ...], n_features: int, seed: int) -> BaseMab:
+            std_ids = {a for a in spec if a.startswith("a")}
+            quant_ids = {a for a in spec if a.startswith("q")}
+            kwargs: Dict[str, Any] = {"action_ids": std_ids, "quantitative_action_ids": quant_ids}
+            if quant_ids:
+                kwargs["dimension"] = 1
+            if mab_kind == "smab":
+                return SmabBernoulli.cold_start(**kwargs)
+            kwargs["n_features"] = n_features
+            kwargs["random_seed"] = seed
+            if std_ids:
+                kwargs["update_kwargs"] = {"num_steps": 1}
+            if quant_ids:
+                kwargs["base_model_cold_start_kwargs"] = {"update_kwargs": {"num_steps": 1}}
+            return CmabBernoulli.cold_start(**kwargs)
+
+        src_std = {a for a in src_spec if a.startswith("a")}
+        src_quant = {a for a in src_spec if a.startswith("q")}
+        tgt_std = {a for a in tgt_spec if a.startswith("a")}
+        tgt_quant = {a for a in tgt_spec if a.startswith("q")}
+
+        current = _make_mab(src_spec, n_features=2, seed=0)
+        if mab_kind == "smab":
+            if "q1" in src_quant:
+                current.update(actions=["q1"], rewards=[1], quantities=[[0.5]])
+            if "a1" in src_std:
+                current.update(actions=["a1"], rewards=[1], quantities=[None])
+        else:
+            if "q1" in src_quant:
+                current.update(context=np.ones((1, 2)), actions=["q1"], rewards=[1], quantities=[[0.5]])
+            if "a1" in src_std:
+                current.update(context=np.ones((1, 2)), actions=["a1"], rewards=[1], quantities=[None])
+        # Also exercise feature growth on CMAB while changing the quantitative/standard arm mix.
+        template = _make_mab(tgt_spec, n_features=3, seed=1)
+
+        merged = edit_model_on_the_fly(current, template)
+        assert set(merged.actions.keys()) == set(tgt_spec)
+        for aid in tgt_quant:
+            assert isinstance(merged.actions[aid], QuantitativeModel)
+        for aid in tgt_std:
+            assert not isinstance(merged.actions[aid], QuantitativeModel)
+        if mab_kind == "smab" and "a1" in src_std and "a1" in tgt_std:
+            assert merged.actions["a1"].n_successes == 2
+        if mab_kind == "cmab" and "q1" in src_quant and "q1" in tgt_quant:
+            assert merged.actions["q1"].bnn.feature_config.n_features == 4  # 3 context + 1 quantity
+
+    @pytest.mark.parametrize("mab_kind", ["smab", "cmab"])
+    @pytest.mark.parametrize("src_is_quant", [True, False])
+    def test_overlapping_quantitative_standard_mismatch_raises(self, mab_kind: str, src_is_quant: bool) -> None:
+        """Changing an overlapping arm between quantitative and standard raises TypeError in both directions."""
+
+        def _make_single(is_quant: bool, n_features: int) -> BaseMab:
+            kwargs: Dict[str, Any] = (
+                {"quantitative_action_ids": {_ACTION_ID}, "dimension": 1} if is_quant else {"action_ids": {_ACTION_ID}}
+            )
+            if mab_kind == "smab":
+                return SmabBernoulli.cold_start(**kwargs)
+            return CmabBernoulli.cold_start(n_features=n_features, **kwargs)
+
+        current = _make_single(src_is_quant, n_features=2)
+        template = _make_single(not src_is_quant, n_features=3)
+        with pytest.raises(TypeError, match="model type mismatch"):
+            edit_model_on_the_fly(current, template)
+
     def test_transfer_beta_models_no_validation(self) -> None:
         """Test that Beta models skip structural validation."""
         current = SmabBernoulli.cold_start(action_ids={_ACTION_ID, "a2"}, strategy=ClassicBandit())
@@ -2404,20 +2486,21 @@ class TestBnnResidualConnections:
     atol: float = 1e-6
 
     @pytest.mark.parametrize(
-        "case_id, hidden_dims",
+        "case_id, src_hidden_dims, tgt_hidden_dims",
         [
-            ("linear", []),
-            ("1layer_active", [8]),
-            ("2layer_both_active", [8, 8]),
-            ("2layer_both_padded", [8, 12]),
-            ("2layer_active_then_inactive", [8, 4]),
-            ("2layer_inactive_then_active", [4, 8]),
+            ("linear", [], []),
+            ("1layer_active", [8], [10]),
+            ("2layer_both_active", [8, 8], [10, 10]),
+            ("2layer_both_padded", [8, 12], [10, 14]),
+            ("2layer_active_then_inactive", [8, 4], [10, 4]),
+            ("2layer_inactive_then_active", [4, 8], [4, 8]),
         ],
     )
     def test_add_numerical_with_categorical_preserves_residual_forward_pass(
         self,
         case_id: str,
-        hidden_dims: List[int],
+        src_hidden_dims: List[int],
+        tgt_hidden_dims: List[int],
     ) -> None:
         """Expanding numerical features alongside categoricals with use_residual_connections=True preserves logits."""
         n_extra = self.n_features_new - self.n_features_old
@@ -2426,7 +2509,7 @@ class TestBnnResidualConnections:
                 action_ids={self.action_id},
                 n_features=self.n_features_old,
                 categorical_features=self.cat_features,
-                hidden_dim_list=hidden_dims,
+                hidden_dim_list=src_hidden_dims,
                 use_residual_connections=True,
                 strategy=ClassicBandit(),
             ),
@@ -2436,7 +2519,7 @@ class TestBnnResidualConnections:
             action_ids={self.action_id},
             n_features=self.n_features_new,
             categorical_features=self.cat_features,
-            hidden_dim_list=hidden_dims,
+            hidden_dim_list=tgt_hidden_dims,
             use_residual_connections=True,
             strategy=ClassicBandit(),
         )
@@ -2456,7 +2539,8 @@ class TestBnnResidualConnections:
     def test_residual_preservation_mo_quantitative_and_reordered_categoricals(self) -> None:
         """MO, quantitative BNN, and reordered-categorical CMABs preserve residual forward passes."""
         n_extra = self.n_features_new - self.n_features_old
-        hidden_dims = [8, 8]
+        src_hidden_dims = [8, 8]
+        tgt_hidden_dims = [10, 10]
         rng = np.random.default_rng(self.seed)
         x_old = _BackboneTestHelper.make_context(
             rng, self.n_samples, self.n_features_old, categorical_features=self.cat_features
@@ -2470,7 +2554,7 @@ class TestBnnResidualConnections:
                 n_features=self.n_features_old,
                 n_objectives=self.n_objectives,
                 categorical_features=self.cat_features,
-                hidden_dim_list=hidden_dims,
+                hidden_dim_list=src_hidden_dims,
                 use_residual_connections=True,
                 strategy=MultiObjectiveBandit(),
             ),
@@ -2481,7 +2565,7 @@ class TestBnnResidualConnections:
             n_features=self.n_features_new,
             n_objectives=self.n_objectives,
             categorical_features=self.cat_features,
-            hidden_dim_list=hidden_dims,
+            hidden_dim_list=tgt_hidden_dims,
             use_residual_connections=True,
             strategy=MultiObjectiveBandit(),
         )
@@ -2494,14 +2578,13 @@ class TestBnnResidualConnections:
             )
 
         # Quantitative BNN
-        bnn_kwargs = {"hidden_dim_list": hidden_dims, "use_residual_connections": True}
         cur_q = self.helper.randomize_cmab(
             CmabBernoulli.cold_start(
                 quantitative_action_ids={self.action_id},
                 dimension=self.quant_dim,
                 n_features=self.n_features_old,
                 categorical_features=self.cat_features,
-                base_model_cold_start_kwargs=bnn_kwargs,
+                base_model_cold_start_kwargs={"hidden_dim_list": src_hidden_dims, "use_residual_connections": True},
             ),
             seed=self.seed,
         )
@@ -2510,7 +2593,7 @@ class TestBnnResidualConnections:
             dimension=self.quant_dim,
             n_features=self.n_features_new,
             categorical_features=self.cat_features,
-            base_model_cold_start_kwargs=bnn_kwargs,
+            base_model_cold_start_kwargs={"hidden_dim_list": tgt_hidden_dims, "use_residual_connections": True},
         )
         mrg_q = edit_model_on_the_fly(cur_q, tpl_q)
         quantities = rng.uniform(0.0, 1.0, size=(self.n_samples, self.quant_dim))
@@ -2526,7 +2609,7 @@ class TestBnnResidualConnections:
                 action_ids={self.action_id},
                 n_features=self.reorder_n_features,
                 categorical_features=self.reorder_cats_src,
-                hidden_dim_list=hidden_dims,
+                hidden_dim_list=src_hidden_dims,
                 use_residual_connections=True,
                 strategy=ClassicBandit(),
             ),
@@ -2536,7 +2619,7 @@ class TestBnnResidualConnections:
             action_ids={self.action_id},
             n_features=self.reorder_n_features,
             categorical_features=self.reorder_cats_tgt,
-            hidden_dim_list=hidden_dims,
+            hidden_dim_list=src_hidden_dims,
             use_residual_connections=True,
             strategy=ClassicBandit(),
         )
@@ -2635,6 +2718,55 @@ class TestBnnResidualConnections:
         )
         assert edit_model_on_the_fly(cur_no_res, tpl_no_res).actions[self.action_id].hidden_dim_list == tgt_hidden
 
+    @pytest.mark.parametrize(
+        "src_features, tgt_features, src_hidden, tgt_hidden, min_expected",
+        [
+            (4, 5, [6], [6], 7),
+            (4, 4, [6, 10], [8, 10], 12),
+        ],
+    )
+    def test_residual_insufficient_zero_pad_capacity_raises_value_error(
+        self,
+        src_features: int,
+        tgt_features: int,
+        src_hidden: List[int],
+        tgt_hidden: List[int],
+        min_expected: int,
+    ) -> None:
+        """Shrinking zero-padded capacity on an active residual layer raises ValueError."""
+        cur_res = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=src_features,
+            hidden_dim_list=src_hidden,
+            use_residual_connections=True,
+            strategy=ClassicBandit(),
+        )
+        tpl_res = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=tgt_features,
+            hidden_dim_list=tgt_hidden,
+            use_residual_connections=True,
+            strategy=ClassicBandit(),
+        )
+        with pytest.raises(ValueError, match=f"at least {min_expected}"):
+            edit_model_on_the_fly(cur_res, tpl_res)
+
+        cur_no_res = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=src_features,
+            hidden_dim_list=src_hidden,
+            use_residual_connections=False,
+            strategy=ClassicBandit(),
+        )
+        tpl_no_res = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=tgt_features,
+            hidden_dim_list=tgt_hidden,
+            use_residual_connections=False,
+            strategy=ClassicBandit(),
+        )
+        assert edit_model_on_the_fly(cur_no_res, tpl_no_res).actions[self.action_id].hidden_dim_list == tgt_hidden
+
 
 def _all_concrete_mab_subclasses() -> Set[Type[BaseMab]]:
     """Return every concrete (leaf) BaseMab subclass defined in pybandits."""
@@ -2643,7 +2775,12 @@ def _all_concrete_mab_subclasses() -> Set[Type[BaseMab]]:
     while stack:
         cls = stack.pop()
         subs = cls.__subclasses__()
-        if not subs and not inspect.isabstract(cls) and not cls.__name__.startswith("Base"):
+        if (
+            not subs
+            and not inspect.isabstract(cls)
+            and not cls.__name__.startswith("Base")
+            and cls.__module__.startswith("pybandits.")
+        ):
             discovered.add(cls)
         stack.extend(subs)
     return discovered

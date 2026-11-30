@@ -130,19 +130,16 @@ def _reconstruct_mab(mab_class: Type[BaseMab], state_dict: Dict[str, Any]) -> Ba
 _VARIANT_LABELS = (
     ("CMAB", "SMAB", "context type (CMAB vs SMAB)"),
     ("MO", "SO", "objective type (MO vs SO)"),
-    ("quantitative", "standard", "action type (quantitative vs standard)"),
     ("continuous", "binary", "reward type (continuous vs binary)"),
 )
 
 
-def _mab_variant(mab: BaseMab) -> Tuple[bool, bool, bool, bool]:
-    """Return (is_cmab, is_mo, is_quantitative, is_continuous) for a MAB based on its type and action models."""
-    models = list(mab.actions.values())
-    first_model = models[0] if models else None
+def _mab_variant(mab: BaseMab) -> Tuple[bool, bool, bool]:
+    """Return (is_cmab, is_mo, is_continuous) for a MAB based on its type and action models."""
+    first_model = next(iter(mab.actions.values()), None)
     return (
         isinstance(mab, BaseCmabBernoulli),
         isinstance(first_model, BaseModelMO),
-        bool(models) and all(isinstance(m, QuantitativeModel) for m in models),
         getattr(first_model, "supports_continuous_rewards", False),
     )
 
@@ -204,11 +201,13 @@ def _validate_backbone_compatibility(mab1: BaseMab, mab2: BaseMab) -> None:
 def _validate_mab_compatibility(mab1: BaseMab, mab2: BaseMab) -> None:
     """Validate that two MABs can be merged.
 
-    Checks that both MABs share the same four variant dimensions:
+    Checks that both MABs share the same three MAB-level variant dimensions:
     - Context type: CMAB (contextual) vs SMAB (stochastic)
     - Objective type: MO (multi-objective) vs SO (single-objective)
-    - Action type: quantitative (zooming) vs standard (Bernoulli/Beta)
     - Reward type: continuous (Gaussian likelihood) vs binary / soft (Bernoulli likelihood)
+
+    Quantitative vs. standard compatibility is checked per overlapping action in
+    ``_validate_model_compatibility`` because a single MAB may mix both action types.
 
     Parameters
     ----------
@@ -259,9 +258,19 @@ def _validate_single_objective_model(src: Any, tgt: Any, action_id: str, model_l
             )
 
 
+def _validate_action_type_compatibility(src: Any, tgt: Any, action_id: str) -> None:
+    """Ensure an overlapping action does not change between quantitative and standard."""
+    if isinstance(src, QuantitativeModel) != isinstance(tgt, QuantitativeModel):
+        raise TypeError(
+            f"Cannot transfer learned state for action '{action_id}': model type mismatch "
+            f"(source: {type(src).__name__}, template: {type(tgt).__name__})."
+        )
+
+
 def _validate_quantitative_model(src: Any, tgt: Any, action_id: str) -> None:
     """Check that quantity features occupy the same BNN columns in both models."""
-    if type(src) is not type(tgt):
+    _validate_action_type_compatibility(src, tgt, action_id)
+    if isinstance(src, BaseQuantitativeBayesianNeuralNetwork) != isinstance(tgt, BaseQuantitativeBayesianNeuralNetwork):
         raise TypeError(
             f"Cannot transfer learned state for action '{action_id}': model type mismatch "
             f"(source: {type(src).__name__}, template: {type(tgt).__name__})."
@@ -296,9 +305,12 @@ def _validate_model_compatibility(
 
     Raises
     ------
+    TypeError
+        If an overlapping action changes between quantitative and standard models.
     ValueError
         If models have incompatible structures that prevent weight transfer.
     """
+    _validate_action_type_compatibility(source_model, target_model, action_id)
 
     # MO models have a .models list of SO models; validate per-objective
     if isinstance(source_model, BaseModelMO):
@@ -628,12 +640,13 @@ def _validate_residual_connections(
     action_id: str,
     obj_idx: Optional[int] = None,
 ) -> None:
-    """Validate that dimension changes do not toggle any residual skip connection on or off.
+    """Validate that dimension changes preserve residual skip-connection topology and zero-pad capacity.
 
     In ``forward_layers``, a residual skip connection on hidden layer ``l`` is active iff
-    ``output_dim >= input_dim``. Growing ``input_dim`` past ``output_dim`` (or widening
-    ``output_dim`` past ``input_dim``) changes which layers have skip connections and breaks
-    weight compatibility across transfer.
+    ``output_dim >= input_dim``, with ``output_dim - input_dim`` zero-padded hidden units.
+    Growing ``input_dim`` past ``output_dim`` (or widening ``output_dim`` past ``input_dim``)
+    toggles the skip connection, and shrinking ``output_dim - input_dim`` on an active layer
+    leaves too few zero-padded target slots to keep old zero-padded units off new live skips.
     """
     if not use_residual_connections or not src_hidden_dims:
         return
@@ -653,10 +666,21 @@ def _validate_residual_connections(
                 "(active when output_dim >= input_dim). Adjust hidden_dim_list so residual "
                 "connections remain consistently active or inactive across transfer."
             )
+        if src_active and (tgt_out - tgt_in) < (src_out - src_in):
+            min_tgt_out = tgt_in + (src_out - src_in)
+            raise ValueError(
+                f"Cannot transfer learned state for action '{action_id}'{prefix}: "
+                f"layer {layer_idx} ({src_in} -> {src_out} to {tgt_in} -> {tgt_out}) has "
+                f"{src_out - src_in} zero-padded residual unit(s) in source but only "
+                f"{tgt_out - tgt_in} zero-padded slot(s) in template. Increase "
+                f"hidden_dim_list[{layer_idx}] to at least {min_tgt_out} so old zero-padded "
+                "units do not receive new live skip inputs."
+            )
 
 
 def _build_residual_layer_mappings(
     layer0_in_map: List[Optional[int]],
+    src_in_dim: int,
     src_hidden_dims: List[int],
     tgt_hidden_dims: List[int],
     use_residual_connections: bool,
@@ -668,13 +692,14 @@ def _build_residual_layer_mappings(
     - Every surviving input slot keeps its original hidden unit index alignment (propagated
       through consecutive active residual layers).
     - Retained hidden units that previously had zero-padded skips are placed into free
-      zero-padded target slots first so newly appended live skip inputs do not perturb them
-      whenever capacity allows.
+      zero-padded target slots first (guaranteed to fit after ``_validate_residual_connections``)
+      so newly appended live skip inputs never perturb them.
     """
     mappings: List[Tuple[List[Optional[int]], Optional[List[Optional[int]]]]] = []
     cur_in_map = layer0_in_map
 
-    for src_out, tgt_out in zip(src_hidden_dims, tgt_hidden_dims):
+    for layer_idx, (src_out, tgt_out) in enumerate(zip(src_hidden_dims, tgt_hidden_dims)):
+        src_in = src_in_dim if layer_idx == 0 else src_hidden_dims[layer_idx - 1]
         tgt_in = len(cur_in_map)
         residual_active = use_residual_connections and tgt_out >= tgt_in
         input_shifted = any(src_i is not None and src_i != i for i, src_i in enumerate(cur_in_map))
@@ -696,8 +721,8 @@ def _build_residual_layer_mappings(
                 else:
                     still_unplaced.append(s)
 
-            # Place remaining old units into free zero-padded skip slots first so newly added
-            # live skip inputs do not perturb them whenever capacity allows.
+            # Prioritize displaced old zero-padded units (s >= src_in) for free zero-padded target slots.
+            still_unplaced.sort(key=lambda s: s < src_in)
             free_pad = [c for c in range(tgt_in, tgt_out) if out_map[c] is None]
             free_input = [c for c in range(tgt_in) if out_map[c] is None]
             for pos, src_idx in zip(free_pad + free_input, still_unplaced):
@@ -758,6 +783,7 @@ def _expand_bnn_weights(
     layer0_in_map: List[Optional[int]] = [source_positions.get(key) for key in target_rows]
     layer_mappings = _build_residual_layer_mappings(
         layer0_in_map=layer0_in_map,
+        src_in_dim=len(current_rows),
         src_hidden_dims=src_hidden_dims,
         tgt_hidden_dims=tgt_hidden_dims,
         use_residual_connections=use_residual_connections,
@@ -1123,6 +1149,7 @@ def _expand_with_template_weights(
     for action_id in set(current_cmab.actions.keys()) & set(template_cmab.actions.keys()):
         src_model = current_cmab.actions[action_id]
         tgt_model = template_cmab.actions[action_id]
+        _validate_action_type_compatibility(src_model, tgt_model, action_id)
         if isinstance(src_model, BaseQuantitativeBayesianNeuralNetwork):
             _validate_quantitative_model(src_model, tgt_model, action_id)
             src_model, tgt_model = src_model.bnn, tgt_model.bnn
