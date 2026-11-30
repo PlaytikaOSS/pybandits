@@ -257,7 +257,9 @@ class BaseCmabBernoulli(BaseMab, ABC):
             _old_format = False
 
         for action_id, action_state in actions_dict.items():
-            if "feature_config" not in action_state:  # v5.0.0 compatability
+            # Quantitative actions already use the current nested BNN state shape.
+            # Only legacy flat BNN actions need feature_config inferred here.
+            if "feature_config" not in action_state and "bnn" not in action_state:  # v5.0.0 compatibility
                 layer_params = action_state["model_params"]["bnn_layer_params"]
                 if not layer_params:
                     raise ValueError("Cannot infer feature_config: bnn_layer_params is empty.")
