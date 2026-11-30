@@ -38,6 +38,7 @@ from pybandits.base_model import BaseModelMO, BaseModelSO
 from pybandits.cmab import BaseCmabBernoulli
 from pybandits.mab import BaseMab
 from pybandits.model import BaseBayesianNeuralNetwork
+from pybandits.model.bnn.backbone import MLPBackbone
 from pybandits.quantitative_model import BaseQuantitativeBayesianNeuralNetwork, QuantitativeModel
 
 
@@ -136,13 +137,68 @@ _VARIANT_LABELS = (
 
 def _mab_variant(mab: BaseMab) -> Tuple[bool, bool, bool, bool]:
     """Return (is_cmab, is_mo, is_quantitative, is_continuous) for a MAB based on its type and action models."""
-    first_model = next(iter(mab.actions.values()), None)
+    models = list(mab.actions.values())
+    first_model = models[0] if models else None
     return (
         isinstance(mab, BaseCmabBernoulli),
         isinstance(first_model, BaseModelMO),
-        isinstance(first_model, QuantitativeModel),
+        bool(models) and all(isinstance(m, QuantitativeModel) for m in models),
         getattr(first_model, "supports_continuous_rewards", False),
     )
+
+
+def _get_backbone(mab: BaseMab) -> Optional[MLPBackbone]:
+    """Return the shared ``MLPBackbone`` attached to ``mab``'s meta-model, or ``None``."""
+    return getattr(mab.actions_manager.meta_model, "backbone", None)
+
+
+def _action_has_trained_bnn(model: Any) -> bool:
+    """Return True if ``model`` contains a BNN that has observed at least one reward."""
+    if isinstance(model, BaseModelMO):
+        return any(_action_has_trained_bnn(obj) for obj in model.models)
+    if isinstance(model, BaseQuantitativeBayesianNeuralNetwork):
+        return _action_has_trained_bnn(model.bnn)
+    if isinstance(model, BaseBayesianNeuralNetwork):
+        return not model._is_first_fit
+    return False
+
+
+def _validate_backbone_compatibility(mab1: BaseMab, mab2: BaseMab) -> None:
+    """Validate that two MABs have compatible shared-backbone configurations.
+
+    Checks:
+    - Backbone presence/absence must match (cannot transfer between backbone and non-backbone CMABs).
+    - All structural backbone fields (``MLPBackbone.transfer_structural_keys``: ``activation``,
+      ``hidden_dims``, ``embedding_dim``, ``categorical_features``) must match.
+    - ``n_features`` cannot shrink (template must have the same or more features than source).
+
+    Raises
+    ------
+    ValueError
+        If backbone presence or structural configuration is incompatible.
+    """
+    bb1 = _get_backbone(mab1)
+    bb2 = _get_backbone(mab2)
+    if (bb1 is None) != (bb2 is None):
+        raise ValueError(
+            "Cannot transfer learned state between a shared-backbone CMAB and a non-backbone CMAB "
+            f"(source backbone: {'present' if bb1 is not None else 'absent'}, "
+            f"template backbone: {'present' if bb2 is not None else 'absent'})."
+        )
+    if bb1 is None or bb2 is None:
+        return
+
+    for key in type(bb1).transfer_structural_keys:
+        val1 = getattr(bb1, key)
+        val2 = getattr(bb2, key)
+        if val1 != val2:
+            raise ValueError(f"Cannot transfer shared backbone: {key} mismatch (source: {val1!r}, template: {val2!r}).")
+
+    if bb2.n_features < bb1.n_features:
+        raise ValueError(
+            f"Template backbone has fewer features ({bb2.n_features}) than current backbone ({bb1.n_features}). "
+            "Cannot reduce feature dimensions. Template must have same or more features."
+        )
 
 
 def _validate_mab_compatibility(mab1: BaseMab, mab2: BaseMab) -> None:
@@ -316,6 +372,19 @@ def _transfer_learned_state(
     return result
 
 
+def _transfer_backbone_state(
+    target_bb_state: Dict[str, Any],
+    source_bb_state: Dict[str, Any],
+    backbone_instance: MLPBackbone,
+) -> Dict[str, Any]:
+    """Transfer learned ``MLPBackbone`` parameters (``weights``, ``biases``) into target config."""
+    result = target_bb_state.copy()
+    for key in type(backbone_instance).transfer_learned_keys:
+        if key in source_bb_state:
+            result[key] = source_bb_state[key]
+    return result
+
+
 @validate_call
 def _merge_mabs(
     mab1: BaseMab,
@@ -390,6 +459,7 @@ def _merge_mabs(
     >>> # But model_params (learned weights) come from mab1
     """
     _validate_mab_compatibility(mab1, mab2)
+    _validate_backbone_compatibility(mab1, mab2)
     state1 = _get_state_dict(mab1)
     state2 = _get_state_dict(mab2)
 
@@ -432,6 +502,31 @@ def _merge_mabs(
     merged_state = state2
     merged_state["actions_manager"]["meta_model"]["actions"] = merged_actions
 
+    # Transfer learned shared-backbone weights/biases while keeping template's mutable backbone config.
+    # Protect trained template-only heads from being paired with an incompatible source encoder.
+    source_backbone = _get_backbone(mab1)
+    target_backbone = _get_backbone(mab2)
+    if source_backbone is not None and target_backbone is not None:
+        template_only = set(actions2.keys()) - overlapping
+        has_trained_template_only = any(_action_has_trained_bnn(mab2.actions[aid]) for aid in template_only)
+        has_trained_overlapping = any(_action_has_trained_bnn(mab1.actions[aid]) for aid in overlapping)
+        backbones_differ = (
+            source_backbone.weights != target_backbone.weights or source_backbone.biases != target_backbone.biases
+        )
+        if not overlapping and has_trained_template_only:
+            pass
+        elif has_trained_overlapping and has_trained_template_only and backbones_differ:
+            raise ValueError(
+                "Cannot merge trained overlapping heads and trained template-only heads from different "
+                "shared backbones; reinitialize the template-only heads or pass a cold-start template."
+            )
+        else:
+            merged_state["actions_manager"]["meta_model"]["backbone"] = _transfer_backbone_state(
+                target_bb_state=merged_state["actions_manager"]["meta_model"]["backbone"],
+                source_bb_state=state1["actions_manager"]["meta_model"]["backbone"],
+                backbone_instance=source_backbone,
+            )
+
     # Merge actions_with_change sets (for adaptive windowing)
     actions_with_change_1 = set(state1["actions_manager"].get("actions_with_change", []))
     actions_with_change_2 = set(state2["actions_manager"].get("actions_with_change", []))
@@ -444,11 +539,14 @@ def _merge_mabs(
 def _sync_and_expand_dist_params(
     current_params: Dict[str, Any],
     template_params: Dict[str, Any],
+    in_map: Optional[List[Optional[int]]] = None,
+    out_map: Optional[List[Optional[int]]] = None,
 ) -> None:
-    """Synchronize distribution parameter fields and expand dimensions in-place.
+    """Synchronize distribution parameter fields and expand/remap dimensions in-place.
 
-    Handles dist_type changes (e.g., StudentTNormal) by aligning fields to the template,
-    then expands any dimension differences (new input features or hidden units).
+    Handles dist_type changes (e.g., StudentT↔Normal) by aligning fields to the template,
+    then expands and/or permutes any dimension differences (new input features, wider
+    hidden layers, or residual-aligned hidden unit permutations).
 
     Parameters
     ----------
@@ -456,17 +554,25 @@ def _sync_and_expand_dist_params(
         Distribution parameters dict (weight or bias) to modify in-place.
     template_params : Dict[str, Any]
         Template distribution parameters providing target fields and expansion values.
+    in_map : Optional[List[Optional[int]]]
+        Optional target-row → source-row index mapping for 2D weights (``None`` fills from template).
+    out_map : Optional[List[Optional[int]]]
+        Optional target-col → source-col index mapping for 2D weight columns / 1D biases.
     """
     # Align fields to template dist_type: drop extra fields, add missing ones
     for field_name in list(current_params):
         if field_name not in template_params:
             del current_params[field_name]
+    added_fields = set()
     for field_name in template_params:
         if field_name not in current_params:
-            current_params[field_name] = template_params[field_name]
+            current_params[field_name] = copy.deepcopy(template_params[field_name])
+            added_fields.add(field_name)
 
-    # Expand dimensions for shared fields
+    # Expand/remap dimensions for pre-existing shared fields
     for field_name in current_params:
+        if field_name in added_fields:
+            continue
         current_val = current_params[field_name]
         template_val = template_params[field_name]
         if not isinstance(current_val, list) or not current_val:
@@ -476,24 +582,135 @@ def _sync_and_expand_dist_params(
             # 2D weight matrix: input_dim x output_dim
             current_in = len(current_val)
             current_out = len(current_val[0])
-            new_in = len(template_val)
-            new_out = len(template_val[0]) if template_val else current_out
-            if new_in > current_in or new_out > current_out:
-                result = []
-                for row_idx in range(new_in):
-                    if row_idx < current_in:
-                        # Existing input: keep current weights, append new output cols from template
-                        result.append(current_val[row_idx] + template_val[row_idx][current_out:])
-                    else:
-                        # New input feature: use template weights for all output units
-                        result.append(template_val[row_idx])
-                current_params[field_name] = result
+            new_in = len(in_map) if in_map is not None else len(template_val)
+            new_out = len(out_map) if out_map is not None else (len(template_val[0]) if template_val else current_out)
+            row_map = in_map if in_map is not None else [r if r < current_in else None for r in range(new_in)]
+            col_map = out_map if out_map is not None else [c if c < current_out else None for c in range(new_out)]
+
+            if in_map is None and out_map is None:
+                if new_in <= current_in and new_out <= current_out:
+                    continue
+            elif row_map == list(range(current_in)) and col_map == list(range(current_out)):
+                continue
+
+            current_params[field_name] = [
+                [
+                    current_val[src_r][src_c] if src_c is not None else template_val[r][c]
+                    for c, src_c in enumerate(col_map)
+                ]
+                if src_r is not None
+                else list(template_val[r])
+                for r, src_r in enumerate(row_map)
+            ]
         else:
             # 1D bias vector: output_dim
             current_out = len(current_val)
-            new_out = len(template_val)
-            if new_out > current_out:
-                current_params[field_name] = current_val + template_val[current_out:]
+            new_out = len(out_map) if out_map is not None else len(template_val)
+            col_map = out_map if out_map is not None else [c if c < current_out else None for c in range(new_out)]
+
+            if out_map is None:
+                if new_out <= current_out:
+                    continue
+            elif col_map == list(range(current_out)):
+                continue
+
+            current_params[field_name] = [
+                current_val[src_c] if src_c is not None else template_val[c] for c, src_c in enumerate(col_map)
+            ]
+
+
+def _validate_residual_connections(
+    src_in_dim: int,
+    tgt_in_dim: int,
+    src_hidden_dims: List[int],
+    tgt_hidden_dims: List[int],
+    use_residual_connections: bool,
+    action_id: str,
+    obj_idx: Optional[int] = None,
+) -> None:
+    """Validate that dimension changes do not toggle any residual skip connection on or off.
+
+    In ``forward_layers``, a residual skip connection on hidden layer ``l`` is active iff
+    ``output_dim >= input_dim``. Growing ``input_dim`` past ``output_dim`` (or widening
+    ``output_dim`` past ``input_dim``) changes which layers have skip connections and breaks
+    weight compatibility across transfer.
+    """
+    if not use_residual_connections or not src_hidden_dims:
+        return
+
+    prefix = f" (objective {obj_idx})" if obj_idx is not None else ""
+    for layer_idx, (src_out, tgt_out) in enumerate(zip(src_hidden_dims, tgt_hidden_dims)):
+        src_in = src_in_dim if layer_idx == 0 else src_hidden_dims[layer_idx - 1]
+        tgt_in = tgt_in_dim if layer_idx == 0 else tgt_hidden_dims[layer_idx - 1]
+        src_active = src_out >= src_in
+        tgt_active = tgt_out >= tgt_in
+        if src_active != tgt_active:
+            transition = "disable" if src_active else "enable"
+            raise ValueError(
+                f"Cannot transfer learned state for action '{action_id}'{prefix}: "
+                f"dimension change on layer {layer_idx} ({src_in} -> {src_out} to "
+                f"{tgt_in} -> {tgt_out}) would {transition} the residual skip connection "
+                "(active when output_dim >= input_dim). Adjust hidden_dim_list so residual "
+                "connections remain consistently active or inactive across transfer."
+            )
+
+
+def _build_residual_layer_mappings(
+    layer0_in_map: List[Optional[int]],
+    src_hidden_dims: List[int],
+    tgt_hidden_dims: List[int],
+    use_residual_connections: bool,
+) -> List[Tuple[List[Optional[int]], Optional[List[Optional[int]]]]]:
+    """Compute per-layer ``(in_map, out_map)`` preserving active residual skip connections.
+
+    When ``use_residual_connections`` is enabled and a hidden layer's skip connection is active
+    (``output_dim >= input_dim``):
+    - Every surviving input slot keeps its original hidden unit index alignment (propagated
+      through consecutive active residual layers).
+    - Retained hidden units that previously had zero-padded skips are placed into free
+      zero-padded target slots first so newly appended live skip inputs do not perturb them
+      whenever capacity allows.
+    """
+    mappings: List[Tuple[List[Optional[int]], Optional[List[Optional[int]]]]] = []
+    cur_in_map = layer0_in_map
+
+    for src_out, tgt_out in zip(src_hidden_dims, tgt_hidden_dims):
+        tgt_in = len(cur_in_map)
+        residual_active = use_residual_connections and tgt_out >= tgt_in
+        input_shifted = any(src_i is not None and src_i != i for i, src_i in enumerate(cur_in_map))
+        new_input_hits_old_pad = any(src_i is None and i < src_out for i, src_i in enumerate(cur_in_map))
+
+        if residual_active and (input_shifted or new_input_hits_old_pad):
+            out_map: List[Optional[int]] = [None] * tgt_out
+            for i, src_i in enumerate(cur_in_map):
+                if src_i is not None:
+                    out_map[i] = src_i
+            used_src = {s for s in out_map if s is not None}
+            remaining_src = [s for s in range(src_out) if s not in used_src]
+
+            # Keep any remaining old unit already sitting on a free zero-padded slot in place first.
+            still_unplaced: List[int] = []
+            for s in remaining_src:
+                if s >= tgt_in and out_map[s] is None:
+                    out_map[s] = s
+                else:
+                    still_unplaced.append(s)
+
+            # Place remaining old units into free zero-padded skip slots first so newly added
+            # live skip inputs do not perturb them whenever capacity allows.
+            free_pad = [c for c in range(tgt_in, tgt_out) if out_map[c] is None]
+            free_input = [c for c in range(tgt_in) if out_map[c] is None]
+            for pos, src_idx in zip(free_pad + free_input, still_unplaced):
+                out_map[pos] = src_idx
+        else:
+            out_map = [c if c < src_out else None for c in range(tgt_out)]
+
+        mappings.append((cur_in_map, out_map))
+        cur_in_map = out_map
+
+    # Output layer never has a residual connection and keeps its fixed output dimension.
+    mappings.append((cur_in_map, None))
+    return mappings
 
 
 def _expand_bnn_weights(
@@ -502,13 +719,17 @@ def _expand_bnn_weights(
     current_feature_config: Dict[str, Any],
     template_feature_config: Dict[str, Any],
     original_template_feature_config: Dict[str, Any],
+    src_hidden_dims: List[int],
+    tgt_hidden_dims: List[int],
+    use_residual_connections: bool = False,
 ) -> None:
     """Expand BNN model parameters in-place to match template dimensions.
 
     Preserve first-layer rows by feature identity, including embedding coordinates.
     The template may have had its embedding widths reconciled to the deployed model;
-    reshape its first layer before copying learned rows. Later layers have no feature
-    identity and can expand by position.
+    reshape its first layer before copying learned rows. When ``use_residual_connections``
+    is enabled, propagate any input-slot shifts or zero-pad displacements through consecutive
+    active residual layers.
 
     Parameters
     ----------
@@ -522,19 +743,32 @@ def _expand_bnn_weights(
         Template input layout after embedding width reconciliation.
     original_template_feature_config : Dict[str, Any]
         Template input layout before embedding width reconciliation.
+    src_hidden_dims : List[int]
+        Source hidden layer dimensions.
+    tgt_hidden_dims : List[int]
+        Target hidden layer dimensions.
+    use_residual_connections : bool
+        Whether residual skip connections are enabled on both source and template BNNs.
     """
     current_rows = _feature_row_keys(current_feature_config)
     original_template_rows = _feature_row_keys(original_template_feature_config)
     target_rows = _feature_row_keys(template_feature_config)
     source_positions = {key: i for i, key in enumerate(current_rows)}
     template_positions = {key: i for i, key in enumerate(original_template_rows)}
+    layer0_in_map: List[Optional[int]] = [source_positions.get(key) for key in target_rows]
+    layer_mappings = _build_residual_layer_mappings(
+        layer0_in_map=layer0_in_map,
+        src_hidden_dims=src_hidden_dims,
+        tgt_hidden_dims=tgt_hidden_dims,
+        use_residual_connections=use_residual_connections,
+    )
 
     for params_key in ["bnn_layer_params", "bnn_layer_params_init"]:
         if params_key not in current_model_params or params_key not in template_model_params:
             continue
 
-        for layer_idx, (current_layer, template_layer) in enumerate(
-            zip(current_model_params[params_key], template_model_params[params_key])
+        for layer_idx, (current_layer, template_layer, (in_map, out_map)) in enumerate(
+            zip(current_model_params[params_key], template_model_params[params_key], layer_mappings)
         ):
             # Expand weight distribution parameters (2D: input_dim x output_dim)
             current_w = current_layer[BaseBayesianNeuralNetwork.weight_var_name]
@@ -560,22 +794,30 @@ def _expand_bnn_weights(
                         current_w[field_name] = copy.deepcopy(template_rows)
                         continue
                     current_out = len(source_value[0])
+                    col_map = (
+                        out_map
+                        if out_map is not None
+                        else [c if c < current_out else None for c in range(len(template_rows[0]))]
+                    )
                     current_w[field_name] = [
-                        (source_value[source_positions[key]] + template_row[current_out:])
-                        if key in source_positions
+                        [
+                            source_value[src_r][src_c] if src_c is not None else template_row[c]
+                            for c, src_c in enumerate(col_map)
+                        ]
+                        if src_r is not None
                         else copy.deepcopy(template_row)
-                        for key, template_row in zip(target_rows, template_rows)
+                        for src_r, template_row in zip(in_map, template_rows)
                     ]
                 for field_name in list(current_w):
                     if field_name not in template_w:
                         del current_w[field_name]
             else:
-                _sync_and_expand_dist_params(current_w, template_w)
+                _sync_and_expand_dist_params(current_w, template_w, in_map=in_map, out_map=out_map)
 
             # Expand bias distribution parameters (1D: output_dim)
             current_b = current_layer[BaseBayesianNeuralNetwork.bias_var_name]
             template_b = template_layer[BaseBayesianNeuralNetwork.bias_var_name]
-            _sync_and_expand_dist_params(current_b, template_b)
+            _sync_and_expand_dist_params(current_b, template_b, out_map=out_map)
 
 
 def _feature_row_keys(feature_config: Dict[str, Any]) -> List[Tuple[str, int, int]]:
@@ -757,6 +999,89 @@ def _validate_hidden_dims(
             )
 
 
+def _backbone_input_slots(n_features: int, categorical_features: Dict[int, int]) -> List[Tuple[str, int, int]]:
+    """Ordered semantic slot key for each input row of ``MLPBackbone.weights[0]``.
+
+    Matches ``MLPBackbone._expand``: all numerical column indices in ascending order,
+    followed by each categorical column (in ascending ``column_index`` order) expanded into
+    ``cardinality`` one-hot slots.
+    """
+    feature_config = MLPBackbone._build_feature_config(n_features, categorical_features)
+    return _feature_row_keys(feature_config.model_dump())
+
+
+def _expand_backbone_weights(
+    current_bb_state: Dict[str, Any],
+    template_bb_state: Dict[str, Any],
+) -> None:
+    """Expand ``MLPBackbone`` layer-0 input weights in-place when ``n_features`` grows.
+
+    Uses semantic input-slot alignment matching ``MLPBackbone._expand`` so existing numerical
+    and categorical one-hot rows stay aligned even when ``categorical_features`` is non-empty,
+    while newly added numerical feature rows are initialized from the template.
+    """
+    current_n = current_bb_state["n_features"]
+    template_n = template_bb_state["n_features"]
+    if template_n <= current_n:
+        return
+
+    # JSON deserialization turns dict keys into strings; normalize to int column indices.
+    current_cats = {int(k): v for k, v in current_bb_state.get("categorical_features", {}).items()}
+    template_cats = {int(k): v for k, v in template_bb_state.get("categorical_features", {}).items()}
+
+    current_slots = _backbone_input_slots(current_n, current_cats)
+    template_slots = _backbone_input_slots(template_n, template_cats)
+    current_slot_to_row = {slot: idx for idx, slot in enumerate(current_slots)}
+
+    current_w0 = current_bb_state["weights"][0]
+    template_w0 = template_bb_state["weights"][0]
+    current_bb_state["weights"][0] = [
+        current_w0[current_slot_to_row[slot]] if slot in current_slot_to_row else template_w0[row_idx]
+        for row_idx, slot in enumerate(template_slots)
+    ]
+    current_bb_state["n_features"] = template_n
+
+
+def _expand_single_bnn_action(
+    current_bnn_state: Dict[str, Any],
+    template_bnn_state: Dict[str, Any],
+    src_bnn: BaseBayesianNeuralNetwork,
+    tgt_bnn: BaseBayesianNeuralNetwork,
+    action_id: str,
+    obj_idx: Optional[int] = None,
+) -> None:
+    """Expand a single BNN's embeddings and layer weights in-place."""
+    original_template_config = copy.deepcopy(template_bnn_state["feature_config"])
+    _expand_embedding_params(
+        current_bnn_state["model_params"],
+        template_bnn_state["model_params"],
+        current_bnn_state["feature_config"],
+        template_bnn_state["feature_config"],
+        action_id,
+        obj_idx,
+    )
+    residual_enabled = src_bnn.use_residual_connections and tgt_bnn.use_residual_connections
+    _validate_residual_connections(
+        src_in_dim=len(_feature_row_keys(current_bnn_state["feature_config"])),
+        tgt_in_dim=len(_feature_row_keys(template_bnn_state["feature_config"])),
+        src_hidden_dims=src_bnn.hidden_dim_list,
+        tgt_hidden_dims=tgt_bnn.hidden_dim_list,
+        use_residual_connections=residual_enabled,
+        action_id=action_id,
+        obj_idx=obj_idx,
+    )
+    _expand_bnn_weights(
+        current_model_params=current_bnn_state["model_params"],
+        template_model_params=template_bnn_state["model_params"],
+        current_feature_config=current_bnn_state["feature_config"],
+        template_feature_config=template_bnn_state["feature_config"],
+        original_template_feature_config=original_template_config,
+        src_hidden_dims=src_bnn.hidden_dim_list,
+        tgt_hidden_dims=tgt_bnn.hidden_dim_list,
+        use_residual_connections=residual_enabled,
+    )
+
+
 def _expand_with_template_weights(
     current_cmab: BaseCmabBernoulli,
     template_cmab: BaseCmabBernoulli,
@@ -817,54 +1142,49 @@ def _expand_with_template_weights(
     current_state = _get_state_dict(current_cmab)
     template_state = _get_state_dict(template_cmab)
 
+    # When a shared backbone is present, raw input-feature expansion operates on backbone.weights[0].
+    # Per-arm heads sit on backbone.embedding_dim (validated equal) and only expand if head hidden dims grew.
+    if _get_backbone(current_cmab) is not None:
+        _expand_backbone_weights(
+            current_state["actions_manager"]["meta_model"]["backbone"],
+            template_state["actions_manager"]["meta_model"]["backbone"],
+        )
+
     current_actions = current_state["actions_manager"]["meta_model"]["actions"]
     template_actions = template_state["actions_manager"]["meta_model"]["actions"]
 
-    # For each overlapping action, expand by appending template's new features
+    # For each overlapping action, expand embeddings and slot-aligned / residual-safe BNN weights
     for action_id in set(current_actions.keys()) & set(template_actions.keys()):
         current_action = current_actions[action_id]
         template_action = template_actions[action_id]
         action_model = current_cmab.actions[action_id]
+        template_model = template_cmab.actions[action_id]
 
         if isinstance(action_model, BaseModelMO):
             # Multi-objective: each objective has its own BNN model
             for model_idx in range(len(current_action["models"])):
                 if model_idx >= len(template_action["models"]):
                     continue
-                original_template_config = copy.deepcopy(template_action["models"][model_idx]["feature_config"])
-                _expand_embedding_params(
-                    current_action["models"][model_idx]["model_params"],
-                    template_action["models"][model_idx]["model_params"],
-                    current_action["models"][model_idx]["feature_config"],
-                    template_action["models"][model_idx]["feature_config"],
-                    action_id,
-                    model_idx,
-                )
-                _expand_bnn_weights(
-                    current_action["models"][model_idx]["model_params"],
-                    template_action["models"][model_idx]["model_params"],
-                    current_action["models"][model_idx]["feature_config"],
-                    template_action["models"][model_idx]["feature_config"],
-                    original_template_config,
+                _expand_single_bnn_action(
+                    current_bnn_state=current_action["models"][model_idx],
+                    template_bnn_state=template_action["models"][model_idx],
+                    src_bnn=action_model.models[model_idx],
+                    tgt_bnn=template_model.models[model_idx],
+                    action_id=action_id,
+                    obj_idx=model_idx,
                 )
         elif isinstance(action_model, (BaseBayesianNeuralNetwork, BaseQuantitativeBayesianNeuralNetwork)):
             if isinstance(action_model, BaseQuantitativeBayesianNeuralNetwork):
                 current_action, template_action = current_action["bnn"], template_action["bnn"]
-            # Single-objective BNN
-            original_template_config = copy.deepcopy(template_action["feature_config"])
-            _expand_embedding_params(
-                current_action["model_params"],
-                template_action["model_params"],
-                current_action["feature_config"],
-                template_action["feature_config"],
-                action_id,
-            )
-            _expand_bnn_weights(
-                current_action["model_params"],
-                template_action["model_params"],
-                current_action["feature_config"],
-                template_action["feature_config"],
-                original_template_config,
+                src_bnn, tgt_bnn = action_model.bnn, template_model.bnn
+            else:
+                src_bnn, tgt_bnn = action_model, template_model
+            _expand_single_bnn_action(
+                current_bnn_state=current_action,
+                template_bnn_state=template_action,
+                src_bnn=src_bnn,
+                tgt_bnn=tgt_bnn,
+                action_id=action_id,
             )
         else:
             raise TypeError(
@@ -915,9 +1235,15 @@ def edit_model_on_the_fly(
     store n_successes and n_failures counts.
 
     For CMABs, architecture changes are handled in a single pass:
-    - More input features, same hidden dims: expands first-layer input rows from template
+    - More input features, same hidden dims: expands first-layer input rows from template,
+      keeping existing numerical and categorical embedding slots aligned
     - Same input features, larger hidden dims: expands all layers' output columns from template
     - Both more features and larger hidden dims: expands rows and columns simultaneously
+    - Active residual skip connections (``use_residual_connections=True``): propagates any
+      layer-0 slot shifts or zero-pad displacements through consecutive active residual layers;
+      raises ValueError if a dimension change would toggle a layer's skip connection on or off
+    - Shared ``MLPBackbone``: preserves learned backbone weights/biases, applies mutable backbone
+      config from template, and slot-aligns ``backbone.weights[0]`` when ``n_features`` grows
     - New categorical feature appended to feature vector: embedding copied from template
     - Grown cardinality (same embedding_dim): new category rows appended to embedding from template
     - Fewer input features: raises ValueError (cannot reduce dimensions)
@@ -991,12 +1317,14 @@ def edit_model_on_the_fly(
     ...     print("Error: activation mismatch prevents transfer")
     """
     _validate_mab_compatibility(current_mab, new_mab)
+    _validate_backbone_compatibility(current_mab, new_mab)
 
     # For CMABs, expand current to match template's architecture (input dim and/or hidden dims).
     # _expand_with_template_weights is a no-op when dimensions already match.
     if isinstance(current_mab, BaseCmabBernoulli) and isinstance(new_mab, BaseCmabBernoulli):
         overlapping_actions = set(current_mab.actions.keys()) & set(new_mab.actions.keys())
-        if overlapping_actions:
+        has_backbone = _get_backbone(current_mab) is not None
+        if overlapping_actions or has_backbone:
             try:
                 current_dim = current_mab.input_dim
                 new_dim = new_mab.input_dim

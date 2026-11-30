@@ -23,8 +23,11 @@
 """Tests for transfer learning functionality."""
 
 import copy
+import inspect
 import json
-from typing import Any, Callable, Dict, List, Set, Tuple, Union
+import random
+import warnings
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type, Union
 
 import numpy as np
 import pytest
@@ -32,11 +35,50 @@ from hypothesis import assume, given
 from hypothesis import strategies as st
 from pytest import MonkeyPatch
 
+from pybandits.actions_manager import ActionsManager, CmabActionsManager, SmabActionsManager
 from pybandits.base import ActionId
-from pybandits.cmab import CmabBernoulli, CmabBernoulliMO, CmabGaussian
-from pybandits.model import BaseBayesianNeuralNetwork, GaussianBayesianNeuralNetwork, PosteriorInflationScope
-from pybandits.quantitative_model import BaseQuantitativeBayesianNeuralNetwork, QuantitativeBayesianNeuralNetwork
-from pybandits.smab import SmabBernoulli, SmabBernoulliCC, SmabBernoulliMO
+from pybandits.base_model import BaseModelMO, BaseModelSO
+from pybandits.cmab import (
+    BaseCmabBernoulli,
+    CmabBernoulli,
+    CmabBernoulliBAI,
+    CmabBernoulliCC,
+    CmabBernoulliDP,
+    CmabBernoulliMO,
+    CmabBernoulliMOCC,
+    CmabGaussian,
+)
+from pybandits.mab import BaseMab
+from pybandits.meta_model import BaseMetaModel, CmabMetaModel, SmabMetaModel
+from pybandits.model import (
+    BaseBayesianNeuralNetwork,
+    BaseBeta,
+    BayesianNeuralNetworkCC,
+    BayesianNeuralNetworkDP,
+    BetaCC,
+    BetaDP,
+    GaussianBayesianNeuralNetwork,
+    PosteriorInflationScope,
+)
+from pybandits.model.bnn.backbone import MLPBackbone
+from pybandits.quantitative_model import (
+    BaseQuantitativeBayesianNeuralNetwork,
+    BaseZooming,
+    QuantitativeBayesianNeuralNetwork,
+    QuantitativeBayesianNeuralNetworkCC,
+    QuantitativeBayesianNeuralNetworkDP,
+    QuantitativeModel,
+    ZoomingCC,
+    ZoomingDP,
+)
+from pybandits.smab import (
+    SmabBernoulli,
+    SmabBernoulliBAI,
+    SmabBernoulliCC,
+    SmabBernoulliDP,
+    SmabBernoulliMO,
+    SmabBernoulliMOCC,
+)
 from pybandits.strategy import (
     ClassicBandit,
     CostControlBandit,
@@ -1909,3 +1951,1082 @@ class TestBiasCalibratedTransfer:
             mab.update(**_calibration_batch(kind, rng, first_batch=not cycle, action_ids=action_ids))
         expected.extend((self.new_action_id, idx) for idx, _ in enumerate(_calibration_models(mab, self.new_action_id)))
         assert sorted(calibrated_models) == sorted(expected)
+
+
+# ---------------------------------------------------------------------------
+# Shared-backbone transfer, residual connections, field coverage, & identity
+# ---------------------------------------------------------------------------
+
+_BACKBONE_STRUCTURAL_KEY_VALUES: Dict[str, Tuple[Any, Any]] = {
+    "activation": ("relu", "tanh"),
+    "hidden_dims": ([8], [8, 4]),
+    "embedding_dim": (4, 6),
+    "categorical_features": ({}, {1: 3}),
+}
+
+assert set(_BACKBONE_STRUCTURAL_KEY_VALUES) == set(MLPBackbone.transfer_structural_keys), (
+    "_BACKBONE_STRUCTURAL_KEY_VALUES must cover exactly MLPBackbone.transfer_structural_keys. "
+    f"Missing: {set(MLPBackbone.transfer_structural_keys) - set(_BACKBONE_STRUCTURAL_KEY_VALUES)}, "
+    f"Extra: {set(_BACKBONE_STRUCTURAL_KEY_VALUES) - set(MLPBackbone.transfer_structural_keys)}"
+)
+
+
+class _BackboneTestHelper:
+    """Utility class for constructing, training, and inspecting shared-backbone CMABs in transfer tests."""
+
+    default_actions: Set[ActionId] = {"a1", "a2"}
+    default_n_features: int = 5
+    default_bb_hidden_dims: List[int] = [8, 4]
+    default_embedding_dim: int = 4
+    default_head_hidden_dims: List[int] = [4]
+    default_activation: str = "gelu"
+    default_l2_anchoring: float = 100.0
+    default_n_samples: int = 16
+    default_n_objectives: int = 2
+    default_reward_loc: float = 1.5
+    default_reward_scale: float = 2.0
+    default_seed: int = 42
+    default_update_kwargs: Dict[str, Any] = {
+        "num_steps": 4,
+        "batch_size": 8,
+        "optimizer_kwargs": {"step_size": 5e-2},
+    }
+
+    @classmethod
+    def make_context(
+        cls,
+        rng: np.random.Generator,
+        n_samples: int,
+        n_features: int,
+        categorical_features: Optional[Dict[int, int]] = None,
+    ) -> np.ndarray:
+        """Generate a context matrix with valid integer codes on categorical columns."""
+        context = rng.normal(size=(n_samples, n_features))
+        if categorical_features:
+            for col_idx, cardinality in categorical_features.items():
+                context[:, col_idx] = rng.integers(0, cardinality, size=n_samples)
+        return context
+
+    @classmethod
+    def make_cmab(
+        cls,
+        mab_cls: Type[BaseCmabBernoulli] = CmabBernoulli,
+        *,
+        action_ids: Optional[Set[ActionId]] = None,
+        n_features: Optional[int] = None,
+        backbone_hidden_dims: Optional[List[int]] = None,
+        embedding_dim: Optional[int] = None,
+        activation: Optional[str] = None,
+        l2_anchoring: Optional[float] = None,
+        lr: Optional[float] = None,
+        head_hidden_dims: Optional[List[int]] = None,
+        categorical_features: Optional[Dict[int, int]] = None,
+        seed: Optional[int] = None,
+        with_backbone: bool = True,
+    ) -> BaseCmabBernoulli:
+        """Build a cold-started CMAB with (or without) a shared MLPBackbone."""
+        arms = cls.default_actions if action_ids is None else action_ids
+        n_feat = cls.default_n_features if n_features is None else n_features
+        emb_dim = cls.default_embedding_dim if embedding_dim is None else embedding_dim
+        act = cls.default_activation if activation is None else activation
+        rng_seed = cls.default_seed if seed is None else seed
+        common: Dict[str, Any] = {
+            "n_features": emb_dim if with_backbone else n_feat,
+            "hidden_dim_list": list(cls.default_head_hidden_dims if head_hidden_dims is None else head_hidden_dims),
+            "activation": act,
+            "update_kwargs": copy.deepcopy(cls.default_update_kwargs),
+            "random_seed": rng_seed,
+        }
+        if with_backbone:
+            bb_kwargs: Dict[str, Any] = {
+                "n_features": n_feat,
+                "hidden_dims": list(
+                    cls.default_bb_hidden_dims if backbone_hidden_dims is None else backbone_hidden_dims
+                ),
+                "embedding_dim": emb_dim,
+                "activation": act,
+                "l2_anchoring": cls.default_l2_anchoring if l2_anchoring is None else l2_anchoring,
+                "random_seed": rng_seed,
+            }
+            if lr is not None:
+                bb_kwargs["lr"] = lr
+            if categorical_features:
+                bb_kwargs["categorical_features"] = dict(categorical_features)
+            common["backbone"] = MLPBackbone.cold_start(**bb_kwargs)
+        elif categorical_features:
+            common["categorical_features"] = dict(categorical_features)
+
+        if mab_cls is CmabGaussian:
+            return CmabGaussian.cold_start(
+                action_ids=arms,
+                reward_loc=cls.default_reward_loc,
+                reward_scale=cls.default_reward_scale,
+                **common,
+            )
+        if mab_cls is CmabBernoulliMO:
+            return CmabBernoulliMO.cold_start(action_ids=arms, n_objectives=cls.default_n_objectives, **common)
+        if mab_cls is CmabBernoulliMOCC:
+            return CmabBernoulliMOCC.cold_start(
+                action_ids_cost={aid: float(i + 1) for i, aid in enumerate(sorted(arms))},
+                n_objectives=cls.default_n_objectives,
+                **common,
+            )
+        if mab_cls is CmabBernoulliCC:
+            return CmabBernoulliCC.cold_start(
+                action_ids_cost={aid: float(i + 1) for i, aid in enumerate(sorted(arms))}, **common
+            )
+        if mab_cls is CmabBernoulliDP:
+            return CmabBernoulliDP.cold_start(
+                action_ids_price={aid: float(i + 1) for i, aid in enumerate(sorted(arms))}, **common
+            )
+        return mab_cls.cold_start(action_ids=arms, **common)
+
+    @classmethod
+    def train(cls, mab: BaseCmabBernoulli, rng: np.random.Generator) -> BaseCmabBernoulli:
+        """Run one update pass so both backbone and per-arm heads move away from cold start."""
+        bb = mab.actions_manager.meta_model.backbone
+        cat_feats = bb.categorical_features if bb is not None else None
+        context = cls.make_context(rng, cls.default_n_samples, mab.input_dim, categorical_features=cat_feats)
+        arms_sorted = sorted(mab.actions.keys())
+        actions = [arms_sorted[i % len(arms_sorted)] for i in range(cls.default_n_samples)]
+        if isinstance(mab, CmabGaussian):
+            rewards: Any = (cls.default_reward_loc + context[:, 0] + rng.normal(size=cls.default_n_samples)).tolist()
+        elif isinstance(mab, (CmabBernoulliMO, CmabBernoulliMOCC)):
+            rewards = rng.integers(0, 2, size=(cls.default_n_samples, cls.default_n_objectives)).tolist()
+        else:
+            rewards = rng.integers(0, 2, size=cls.default_n_samples).tolist()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            mab.update(actions=actions, rewards=rewards, context=context)
+        return mab
+
+    @staticmethod
+    def weight_distance(bb_a: MLPBackbone, bb_b: MLPBackbone) -> float:
+        """Euclidean distance between two backbones' weight matrices."""
+        return float(
+            np.sqrt(
+                sum(
+                    np.sum((np.asarray(wa, dtype=np.float64) - np.asarray(wb, dtype=np.float64)) ** 2)
+                    for wa, wb in zip(bb_a.weights, bb_b.weights)
+                )
+            )
+        )
+
+
+class _BnnForwardHelper:
+    """Utility class for deterministic BNN randomization and posterior-mean forward evaluation."""
+
+    param_scale: float = 0.5
+    sigma_low: float = 0.1
+    sigma_high: float = 0.9
+
+    @classmethod
+    def _randomize_bnn_state(cls, bnn_state: Dict[str, Any], rng: np.random.Generator) -> None:
+        model_params = bnn_state["model_params"]
+        for params_key in ("bnn_layer_params", "bnn_layer_params_init"):
+            for layer in model_params.get(params_key, []):
+                for var_name in (BaseBayesianNeuralNetwork.weight_var_name, BaseBayesianNeuralNetwork.bias_var_name):
+                    dist = layer[var_name]
+                    shape = np.asarray(dist["mu"]).shape
+                    dist["mu"] = rng.normal(loc=0.0, scale=cls.param_scale, size=shape).tolist()
+                    dist["sigma"] = rng.uniform(low=cls.sigma_low, high=cls.sigma_high, size=shape).tolist()
+        for outer_key in ("embedding_params", "embedding_params_init"):
+            ep = model_params.get(outer_key)
+            if not ep:
+                continue
+            for inner_key in ("embeddings", "embeddings_init"):
+                for emb in ep.get(inner_key, []):
+                    shape = np.asarray(emb["mu"]).shape
+                    emb["mu"] = rng.normal(loc=0.0, scale=cls.param_scale, size=shape).tolist()
+                    emb["sigma"] = rng.uniform(low=cls.sigma_low, high=cls.sigma_high, size=shape).tolist()
+
+    @classmethod
+    def randomize_cmab(cls, cmab: BaseCmabBernoulli, seed: int) -> BaseCmabBernoulli:
+        """Return a copy of ``cmab`` with deterministically randomized BNN weights, biases, and embeddings."""
+        rng = np.random.default_rng(seed)
+        state = json.loads(cmab.get_state()[1])
+        for action_id, action_state in state["actions_manager"]["meta_model"]["actions"].items():
+            action_model = cmab.actions[action_id]
+            if isinstance(action_model, BaseModelMO):
+                for obj_state in action_state["models"]:
+                    cls._randomize_bnn_state(obj_state, rng)
+            elif isinstance(action_model, BaseQuantitativeBayesianNeuralNetwork):
+                cls._randomize_bnn_state(action_state["bnn"], rng)
+            elif isinstance(action_model, BaseBayesianNeuralNetwork):
+                cls._randomize_bnn_state(action_state, rng)
+        return type(cmab).from_state(json.dumps(state))
+
+    @staticmethod
+    def forward_at_mean(bnn: BaseBayesianNeuralNetwork, context: np.ndarray) -> np.ndarray:
+        """Evaluate ``bnn.forward_pass`` deterministically at posterior mean weights, biases, and embeddings."""
+        n_samples = context.shape[0]
+        sampled_weights = [
+            (
+                np.broadcast_to(np.asarray(layer.weight.mu, dtype=float), (n_samples, *layer.weight.shape)).copy(),
+                np.broadcast_to(np.asarray(layer.bias.mu, dtype=float), (n_samples, *layer.bias.shape)).copy(),
+            )
+            for layer in bnn.model_params.bnn_layer_params
+        ]
+        sampled_embeddings: Optional[List[np.ndarray]] = None
+        if bnn.model_params.embedding_params is not None and bnn.feature_config.categorical_features_configs:
+            sampled_embeddings = [
+                np.asarray(emb.mu, dtype=float)[context[:, cfg.column_index].astype(int)]
+                for emb, cfg in zip(
+                    bnn.model_params.embedding_params.embeddings,
+                    bnn.feature_config.categorical_features_configs,
+                )
+            ]
+        outputs = bnn.forward_pass(
+            sampled_weights=sampled_weights,
+            context=context,
+            sampled_embeddings=sampled_embeddings,
+        )
+        return np.asarray([weighted_sum for _, weighted_sum in outputs], dtype=float)
+
+
+class TestBackboneTransfer:
+    """Tests for shared MLPBackbone preservation, config updates, expansion, and validation."""
+
+    helper = _BackboneTestHelper
+    alt_actions: Set[ActionId] = {"a1", "a3"}
+    disjoint_actions: Set[ActionId] = {"a3", "a4"}
+    cat_col: int = 1
+    cat_cardinality: int = 3
+    n_cycles: int = 3
+    expanded_head_dims: List[int] = [6]
+    atol: float = 1e-6
+
+    @pytest.mark.parametrize(
+        "mab_cls",
+        [
+            CmabBernoulli,
+            CmabGaussian,
+            CmabBernoulliMO,
+            CmabBernoulliCC,
+            CmabBernoulliDP,
+            CmabBernoulliBAI,
+            CmabBernoulliMOCC,
+        ],
+    )
+    def test_backbone_weights_preserved_across_cmab_variants(
+        self,
+        mab_cls: Type[BaseCmabBernoulli],
+        rng: np.random.Generator,
+    ) -> None:
+        """edit_model_on_the_fly preserves trained MLPBackbone weights/biases across all CMAB subclasses."""
+        trained = self.helper.train(self.helper.make_cmab(mab_cls), rng)
+        template = self.helper.make_cmab(mab_cls)
+        assert (
+            self.helper.weight_distance(
+                trained.actions_manager.meta_model.backbone,
+                template.actions_manager.meta_model.backbone,
+            )
+            > 0.0
+        )
+
+        merged = edit_model_on_the_fly(trained, template)
+        src_bb = trained.actions_manager.meta_model.backbone
+        mrg_bb = merged.actions_manager.meta_model.backbone
+        assert mrg_bb.weights == src_bb.weights
+        assert mrg_bb.biases == src_bb.biases
+        assert json.loads(merged.get_state()[1]) == json.loads(trained.get_state()[1])
+
+    @pytest.fixture(scope="class")
+    def trained_num_cmab(self) -> CmabBernoulli:
+        """Pre-trained pure-numerical shared-backbone CmabBernoulli shared across fast Hypothesis tests."""
+        rng = np.random.default_rng(self.helper.default_seed)
+        return self.helper.train(self.helper.make_cmab(CmabBernoulli), rng)
+
+    @pytest.fixture(scope="class")
+    def trained_cat_cmab(self) -> CmabBernoulli:
+        """Pre-trained categorical shared-backbone CmabBernoulli shared across fast Hypothesis tests."""
+        rng = np.random.default_rng(self.helper.default_seed)
+        return self.helper.train(
+            self.helper.make_cmab(CmabBernoulli, categorical_features={self.cat_col: self.cat_cardinality}),
+            rng,
+        )
+
+    @given(
+        new_l2=st.floats(min_value=1.0, max_value=1e4, allow_nan=False, allow_infinity=False),
+        new_lr=st.floats(min_value=1e-5, max_value=1e-1, allow_nan=False, allow_infinity=False),
+        new_seed=st.integers(min_value=1, max_value=1000),
+    )
+    def test_backbone_mutable_config_taken_from_template(
+        self,
+        trained_num_cmab: CmabBernoulli,
+        new_l2: float,
+        new_lr: float,
+        new_seed: int,
+    ) -> None:
+        """Mutable backbone config (l2_anchoring, lr, random_seed) comes from template while weights come from source."""
+        template = self.helper.make_cmab(CmabBernoulli, l2_anchoring=new_l2, lr=new_lr, seed=new_seed)
+
+        merged = edit_model_on_the_fly(trained_num_cmab, template)
+        src_bb = trained_num_cmab.actions_manager.meta_model.backbone
+        mrg_bb = merged.actions_manager.meta_model.backbone
+        assert mrg_bb.weights == src_bb.weights
+        assert mrg_bb.biases == src_bb.biases
+        assert mrg_bb.l2_anchoring == new_l2
+        assert mrg_bb.lr == new_lr
+        assert mrg_bb.random_seed == new_seed
+
+    def test_backbone_preserved_across_multi_cycle_warm_starts(self, rng: np.random.Generator) -> None:
+        """Repeated train -> edit_model_on_the_fly cycles accumulate backbone updates without resetting."""
+        mab = self.helper.make_cmab(CmabGaussian)
+        cold_bb = copy.deepcopy(mab.actions_manager.meta_model.backbone)
+        for _ in range(self.n_cycles):
+            self.helper.train(mab, rng)
+            before_bb = copy.deepcopy(mab.actions_manager.meta_model.backbone)
+            mab = edit_model_on_the_fly(mab, self.helper.make_cmab(CmabGaussian))
+            after_bb = mab.actions_manager.meta_model.backbone
+            assert after_bb.weights == before_bb.weights
+            assert after_bb.biases == before_bb.biases
+            assert self.helper.weight_distance(after_bb, cold_bb) > 0.0
+
+    def test_backbone_action_set_changes(self, rng: np.random.Generator) -> None:
+        """Overlapping + new arm keeps backbone; disjoint cold template gets backbone; disjoint trained template keeps its own."""
+        trained = self.helper.train(self.helper.make_cmab(CmabBernoulli), rng)
+        src_bb = trained.actions_manager.meta_model.backbone
+
+        # Overlapping + new cold-start arm
+        merged_overlap = edit_model_on_the_fly(
+            trained, self.helper.make_cmab(CmabBernoulli, action_ids=self.alt_actions)
+        )
+        assert set(merged_overlap.actions.keys()) == self.alt_actions
+        assert merged_overlap.actions_manager.meta_model.backbone.weights == src_bb.weights
+        assert merged_overlap.actions["a1"].model_params == trained.actions["a1"].model_params
+        assert merged_overlap.actions["a3"]._is_first_fit
+
+        # Disjoint cold-start template: cold-start heads inherit learned source backbone
+        cold_disjoint = self.helper.make_cmab(CmabBernoulli, action_ids=self.disjoint_actions)
+        merged_cold = edit_model_on_the_fly(trained, cold_disjoint)
+        assert set(merged_cold.actions.keys()) == self.disjoint_actions
+        assert merged_cold.actions_manager.meta_model.backbone.weights == src_bb.weights
+
+        # Disjoint already-trained template: keep template's own backbone so trained heads stay aligned
+        trained_disjoint = self.helper.train(
+            self.helper.make_cmab(CmabBernoulli, action_ids=self.disjoint_actions, seed=self.helper.default_seed + 1),
+            rng,
+        )
+        tpl_bb = trained_disjoint.actions_manager.meta_model.backbone
+        merged_trained_disjoint = edit_model_on_the_fly(trained, trained_disjoint)
+        assert merged_trained_disjoint.actions_manager.meta_model.backbone.weights == tpl_bb.weights
+
+        # Mixed trained overlapping + trained template-only heads on different backbones raises ValueError
+        trained_mixed = self.helper.train(
+            self.helper.make_cmab(CmabBernoulli, action_ids=self.alt_actions, seed=self.helper.default_seed + 2),
+            rng,
+        )
+        with pytest.raises(ValueError, match="different shared backbones"):
+            edit_model_on_the_fly(trained, trained_mixed)
+
+    @given(
+        extra_features=st.integers(min_value=1, max_value=4),
+        with_categorical=st.booleans(),
+    )
+    def test_backbone_feature_and_head_expansion_preserves_alignment(
+        self,
+        trained_num_cmab: CmabBernoulli,
+        trained_cat_cmab: CmabBernoulli,
+        extra_features: int,
+        with_categorical: bool,
+    ) -> None:
+        """Growing n_features slot-aligns backbone.weights[0] (even with categoricals) and expands head dims cleanly."""
+        rng = np.random.default_rng(self.helper.default_seed)
+        cat_feats = {self.cat_col: self.cat_cardinality} if with_categorical else None
+        trained = trained_cat_cmab if with_categorical else trained_num_cmab
+        n_old = self.helper.default_n_features
+        n_new = n_old + extra_features
+
+        template = self.helper.make_cmab(
+            CmabBernoulli,
+            n_features=n_new,
+            categorical_features=cat_feats,
+            head_hidden_dims=self.expanded_head_dims,
+        )
+
+        merged = edit_model_on_the_fly(trained, template)
+        src_bb = trained.actions_manager.meta_model.backbone
+        mrg_bb = merged.actions_manager.meta_model.backbone
+
+        assert mrg_bb.n_features == n_new
+        assert mrg_bb.weights[1:] == src_bb.weights[1:]
+        assert mrg_bb.biases == src_bb.biases
+        assert merged.actions["a1"].hidden_dim_list == self.expanded_head_dims
+
+        # With zeros on newly appended numerical features, backbone embeddings must match exactly.
+        x_old = self.helper.make_context(rng, self.helper.default_n_samples, n_old, categorical_features=cat_feats)
+        x_new = np.hstack([x_old, np.zeros((self.helper.default_n_samples, extra_features))])
+        np.testing.assert_allclose(mrg_bb.embed(x_new), src_bb.embed(x_old), atol=self.atol)
+
+    def test_backbone_presence_mismatch_raises(self) -> None:
+        """Merging a backbone CMAB with a non-backbone CMAB raises ValueError in both directions."""
+        with_bb = self.helper.make_cmab(CmabBernoulli, with_backbone=True)
+        without_bb = self.helper.make_cmab(CmabBernoulli, with_backbone=False)
+        with pytest.raises(ValueError, match="backbone"):
+            edit_model_on_the_fly(with_bb, without_bb)
+        with pytest.raises(ValueError, match="backbone"):
+            edit_model_on_the_fly(without_bb, with_bb)
+
+    @pytest.mark.parametrize("key, values", list(_BACKBONE_STRUCTURAL_KEY_VALUES.items()))
+    def test_backbone_structural_mismatch_raises(self, key: str, values: Tuple[Any, Any]) -> None:
+        """Mismatching any MLPBackbone.transfer_structural_keys field raises ValueError."""
+        val_a, val_b = values
+        kwarg_name = "backbone_hidden_dims" if key == "hidden_dims" else key
+        mab_a = self.helper.make_cmab(CmabBernoulli, **{kwarg_name: val_a})
+        mab_b = self.helper.make_cmab(CmabBernoulli, **{kwarg_name: val_b})
+        with pytest.raises(ValueError, match=key):
+            edit_model_on_the_fly(mab_a, mab_b)
+
+    def test_backbone_feature_reduction_raises(self) -> None:
+        """Shrinking n_features on a shared-backbone CMAB raises ValueError."""
+        wide = self.helper.make_cmab(CmabBernoulli, n_features=self.helper.default_n_features)
+        narrow = self.helper.make_cmab(CmabBernoulli, n_features=self.helper.default_n_features - 1)
+        with pytest.raises(ValueError, match="fewer features"):
+            edit_model_on_the_fly(wide, narrow)
+
+
+class TestBnnResidualConnections:
+    """Tests for residual skip-connection alignment, zero-pad preservation, and toggle validation."""
+
+    helper = _BnnForwardHelper
+    action_id: ActionId = "a1"
+    n_features_old: int = 4
+    n_features_new: int = 6
+    cat_features: Dict[int, int] = {1: 5}
+    reorder_n_features: int = 5
+    reorder_cats_src: Dict[int, int] = {1: 4, 3: 6}
+    reorder_cats_tgt: Dict[int, int] = {3: 6, 1: 4}
+    n_samples: int = 16
+    n_objectives: int = 2
+    quant_dim: int = 1
+    seed: int = 123
+    atol: float = 1e-6
+
+    @pytest.mark.parametrize(
+        "case_id, hidden_dims",
+        [
+            ("linear", []),
+            ("1layer_active", [8]),
+            ("2layer_both_active", [8, 8]),
+            ("2layer_both_padded", [8, 12]),
+            ("2layer_active_then_inactive", [8, 4]),
+            ("2layer_inactive_then_active", [4, 8]),
+        ],
+    )
+    def test_add_numerical_with_categorical_preserves_residual_forward_pass(
+        self,
+        case_id: str,
+        hidden_dims: List[int],
+    ) -> None:
+        """Expanding numerical features alongside categoricals with use_residual_connections=True preserves logits."""
+        n_extra = self.n_features_new - self.n_features_old
+        current = self.helper.randomize_cmab(
+            CmabBernoulli.cold_start(
+                action_ids={self.action_id},
+                n_features=self.n_features_old,
+                categorical_features=self.cat_features,
+                hidden_dim_list=hidden_dims,
+                use_residual_connections=True,
+                strategy=ClassicBandit(),
+            ),
+            seed=self.seed,
+        )
+        template = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=self.n_features_new,
+            categorical_features=self.cat_features,
+            hidden_dim_list=hidden_dims,
+            use_residual_connections=True,
+            strategy=ClassicBandit(),
+        )
+        merged = edit_model_on_the_fly(current, template)
+
+        rng = np.random.default_rng(self.seed)
+        x_old = _BackboneTestHelper.make_context(
+            rng, self.n_samples, self.n_features_old, categorical_features=self.cat_features
+        )
+        x_new = np.hstack([x_old, np.zeros((self.n_samples, n_extra))])
+        assert np.allclose(
+            self.helper.forward_at_mean(merged.actions[self.action_id], x_new),
+            self.helper.forward_at_mean(current.actions[self.action_id], x_old),
+            atol=self.atol,
+        ), f"{case_id}: logits diverged"
+
+    def test_residual_preservation_mo_quantitative_and_reordered_categoricals(self) -> None:
+        """MO, quantitative BNN, and reordered-categorical CMABs preserve residual forward passes."""
+        n_extra = self.n_features_new - self.n_features_old
+        hidden_dims = [8, 8]
+        rng = np.random.default_rng(self.seed)
+        x_old = _BackboneTestHelper.make_context(
+            rng, self.n_samples, self.n_features_old, categorical_features=self.cat_features
+        )
+        x_new = np.hstack([x_old, np.zeros((self.n_samples, n_extra))])
+
+        # MO
+        cur_mo = self.helper.randomize_cmab(
+            CmabBernoulliMO.cold_start(
+                action_ids={self.action_id},
+                n_features=self.n_features_old,
+                n_objectives=self.n_objectives,
+                categorical_features=self.cat_features,
+                hidden_dim_list=hidden_dims,
+                use_residual_connections=True,
+                strategy=MultiObjectiveBandit(),
+            ),
+            seed=self.seed,
+        )
+        tpl_mo = CmabBernoulliMO.cold_start(
+            action_ids={self.action_id},
+            n_features=self.n_features_new,
+            n_objectives=self.n_objectives,
+            categorical_features=self.cat_features,
+            hidden_dim_list=hidden_dims,
+            use_residual_connections=True,
+            strategy=MultiObjectiveBandit(),
+        )
+        mrg_mo = edit_model_on_the_fly(cur_mo, tpl_mo)
+        for cur_obj, mrg_obj in zip(cur_mo.actions[self.action_id].models, mrg_mo.actions[self.action_id].models):
+            assert np.allclose(
+                self.helper.forward_at_mean(mrg_obj, x_new),
+                self.helper.forward_at_mean(cur_obj, x_old),
+                atol=self.atol,
+            )
+
+        # Quantitative BNN
+        bnn_kwargs = {"hidden_dim_list": hidden_dims, "use_residual_connections": True}
+        cur_q = self.helper.randomize_cmab(
+            CmabBernoulli.cold_start(
+                quantitative_action_ids={self.action_id},
+                dimension=self.quant_dim,
+                n_features=self.n_features_old,
+                categorical_features=self.cat_features,
+                base_model_cold_start_kwargs=bnn_kwargs,
+            ),
+            seed=self.seed,
+        )
+        tpl_q = CmabBernoulli.cold_start(
+            quantitative_action_ids={self.action_id},
+            dimension=self.quant_dim,
+            n_features=self.n_features_new,
+            categorical_features=self.cat_features,
+            base_model_cold_start_kwargs=bnn_kwargs,
+        )
+        mrg_q = edit_model_on_the_fly(cur_q, tpl_q)
+        quantities = rng.uniform(0.0, 1.0, size=(self.n_samples, self.quant_dim))
+        assert np.allclose(
+            self.helper.forward_at_mean(mrg_q.actions[self.action_id].bnn, np.hstack([quantities, x_new])),
+            self.helper.forward_at_mean(cur_q.actions[self.action_id].bnn, np.hstack([quantities, x_old])),
+            atol=self.atol,
+        )
+
+        # Reordered categoricals
+        cur_re = self.helper.randomize_cmab(
+            CmabBernoulli.cold_start(
+                action_ids={self.action_id},
+                n_features=self.reorder_n_features,
+                categorical_features=self.reorder_cats_src,
+                hidden_dim_list=hidden_dims,
+                use_residual_connections=True,
+                strategy=ClassicBandit(),
+            ),
+            seed=self.seed,
+        )
+        tpl_re = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=self.reorder_n_features,
+            categorical_features=self.reorder_cats_tgt,
+            hidden_dim_list=hidden_dims,
+            use_residual_connections=True,
+            strategy=ClassicBandit(),
+        )
+        mrg_re = edit_model_on_the_fly(cur_re, tpl_re)
+        x_re = _BackboneTestHelper.make_context(
+            rng, self.n_samples, self.reorder_n_features, categorical_features=self.reorder_cats_src
+        )
+        assert np.allclose(
+            self.helper.forward_at_mean(mrg_re.actions[self.action_id], x_re),
+            self.helper.forward_at_mean(cur_re.actions[self.action_id], x_re),
+            atol=self.atol,
+        )
+
+    def test_appended_input_keeps_zero_padded_units_off_live_skip_when_hidden_grows(self) -> None:
+        """Appending a numerical feature while widening hidden_dim_list moves old zero-padded units to free pad slots."""
+        # Source: 4 inputs, 6 hidden units (units 4 and 5 have zero-padded skip).
+        # Target: 5 inputs, 7 hidden units (index 4 receives the new live feature; indices 5 and 6 are zero-padded).
+        src_n, tgt_n = 4, 5
+        src_h, tgt_h = [6], [7]
+        current = self.helper.randomize_cmab(
+            CmabBernoulli.cold_start(
+                action_ids={self.action_id},
+                n_features=src_n,
+                hidden_dim_list=src_h,
+                use_residual_connections=True,
+                strategy=ClassicBandit(),
+            ),
+            seed=self.seed,
+        )
+        template = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=tgt_n,
+            hidden_dim_list=tgt_h,
+            use_residual_connections=True,
+            strategy=ClassicBandit(),
+        )
+        merged = edit_model_on_the_fly(current, template)
+        src_b0 = current.actions[self.action_id].model_params.bnn_layer_params[0].bias.mu
+        tpl_b0 = template.actions[self.action_id].model_params.bnn_layer_params[0].bias.mu
+        mrg_b0 = merged.actions[self.action_id].model_params.bnn_layer_params[0].bias.mu
+
+        # Units 0..3 stay at 0..3; old unit 5 stays at pad 5; old unit 4 moves to pad 6; live slot 4 gets template unit.
+        assert mrg_b0[:src_n] == src_b0[:src_n]
+        assert mrg_b0[4] == tpl_b0[4]
+        assert mrg_b0[5] == src_b0[5]
+        assert mrg_b0[6] == src_b0[4]
+
+    @pytest.mark.parametrize(
+        "src_features, tgt_features, src_hidden, tgt_hidden, expected_transition",
+        [
+            (4, 8, [6], [6], "disable"),
+            (8, 8, [6], [10], "enable"),
+            (4, 4, [6, 6], [8, 6], "disable"),
+            (4, 4, [8, 6], [8, 8], "enable"),
+        ],
+    )
+    def test_residual_connection_toggle_raises_value_error(
+        self,
+        src_features: int,
+        tgt_features: int,
+        src_hidden: List[int],
+        tgt_hidden: List[int],
+        expected_transition: str,
+    ) -> None:
+        """Dimension changes that enable or disable an active residual skip connection raise ValueError."""
+        cur_res = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=src_features,
+            hidden_dim_list=src_hidden,
+            use_residual_connections=True,
+            strategy=ClassicBandit(),
+        )
+        tpl_res = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=tgt_features,
+            hidden_dim_list=tgt_hidden,
+            use_residual_connections=True,
+            strategy=ClassicBandit(),
+        )
+        with pytest.raises(ValueError, match=f"would {expected_transition} the residual skip connection"):
+            edit_model_on_the_fly(cur_res, tpl_res)
+
+        cur_no_res = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=src_features,
+            hidden_dim_list=src_hidden,
+            use_residual_connections=False,
+            strategy=ClassicBandit(),
+        )
+        tpl_no_res = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=tgt_features,
+            hidden_dim_list=tgt_hidden,
+            use_residual_connections=False,
+            strategy=ClassicBandit(),
+        )
+        assert edit_model_on_the_fly(cur_no_res, tpl_no_res).actions[self.action_id].hidden_dim_list == tgt_hidden
+
+
+def _all_concrete_mab_subclasses() -> Set[Type[BaseMab]]:
+    """Return every concrete (leaf) BaseMab subclass defined in pybandits."""
+    discovered: Set[Type[BaseMab]] = set()
+    stack: List[Type[BaseMab]] = [BaseMab]
+    while stack:
+        cls = stack.pop()
+        subs = cls.__subclasses__()
+        if not subs and not inspect.isabstract(cls) and not cls.__name__.startswith("Base"):
+            discovered.add(cls)
+        stack.extend(subs)
+    return discovered
+
+
+class TestTransferFieldCoverage:
+    """Guard test ensuring every Pydantic field across the MAB/model hierarchy is explicitly classified for transfer."""
+
+    _bnn_common: Set[str] = {
+        "decay_factor",
+        "update_kwargs",
+        "feature_config",
+        "random_seed",
+        "calibrate_output_bias",
+        "first_fit_inflation_factor",
+        "first_fit_inflation_scope",
+    }
+    _zooming_common: Set[str] = {
+        "comparison_threshold",
+        "segment_update_factor",
+        "n_comparison_points",
+        "n_max_segments",
+        "base_model",
+    }
+    expected_non_transfer_keys: Dict[Type[Any], Set[str]] = {
+        BaseMab: {
+            "actions_manager",
+            "strategy",
+            "epsilon",
+            "default_action",
+            "default_action_fraction",
+            "limited_actions",
+            "limited_action_fraction",
+            "version",
+            "random_seed",
+        },
+        ActionsManager: {"meta_model", "delta", "use_soft_rewards", "actions_with_change"},
+        SmabActionsManager: {"meta_model", "delta", "use_soft_rewards", "actions_with_change"},
+        CmabActionsManager: {"meta_model", "delta", "use_soft_rewards", "actions_with_change"},
+        BaseMetaModel: {"actions"},
+        SmabMetaModel: {"actions"},
+        CmabMetaModel: {"actions", "backbone", "random_seed"},
+        MLPBackbone: {"n_features", "l2_anchoring", "lr", "random_seed"},
+        BaseModelSO: set(),
+        BaseBeta: {"decay_factor"},
+        BetaCC: {"decay_factor", "cost"},
+        BetaDP: {"decay_factor", "price"},
+        BaseModelMO: {"models"},
+        BaseBayesianNeuralNetwork: _bnn_common,
+        BayesianNeuralNetworkCC: _bnn_common | {"cost"},
+        BayesianNeuralNetworkDP: _bnn_common | {"price"},
+        GaussianBayesianNeuralNetwork: _bnn_common | {"noise_sigma", "noise_log_sigma_prior_std"},
+        QuantitativeModel: set(),
+        BaseZooming: _zooming_common,
+        ZoomingCC: _zooming_common | {"cost"},
+        ZoomingDP: _zooming_common | {"price"},
+        BaseQuantitativeBayesianNeuralNetwork: {"bnn"},
+        QuantitativeBayesianNeuralNetworkCC: {"bnn", "cost"},
+        QuantitativeBayesianNeuralNetworkDP: {"bnn", "price"},
+    }
+
+    def test_all_mab_hierarchy_fields_classified(self) -> None:
+        """Every Pydantic field on MAB/manager/meta-model/backbone/model classes is classified for transfer."""
+        for cls, template_or_container_keys in self.expected_non_transfer_keys.items():
+            classified = (
+                set(getattr(cls, "transfer_learned_keys", ()))
+                | set(getattr(cls, "transfer_structural_keys", ()))
+                | set(getattr(cls, "transfer_extendable_keys", ()))
+                | template_or_container_keys
+            )
+            actual = set(cls.model_fields.keys())
+            assert actual == classified, (
+                f"{cls.__name__} has unclassified or stale transfer fields. "
+                f"Unclassified: {actual - classified}; stale in test: {classified - actual}."
+            )
+
+        base_fields = set(BaseMab.model_fields.keys())
+        for mab_cls in _all_concrete_mab_subclasses():
+            extra_fields = set(mab_cls.model_fields.keys()) - base_fields
+            assert not extra_fields, (
+                f"{mab_cls.__name__} defines extra fields {extra_fields} not handled in transfer.py."
+            )
+
+
+class _IdentityScenarioHelper:
+    """Builds compact deterministic scenarios covering every concrete BaseMab subclass."""
+
+    seed: int = 123
+    n_features: int = 4
+    n_samples: int = 12
+    n_objectives: int = 2
+    actions: Set[ActionId] = {"a1", "a2"}
+    quant_actions: Set[ActionId] = {"q1"}
+    costs: Dict[ActionId, float] = {"a1": 1.0, "a2": 2.0}
+    prices: Dict[ActionId, float] = {"a1": 5.0, "a2": 10.0}
+    probe_quantities: List[float] = [0.25, 0.75]
+    cat_features: Dict[int, int] = {1: 3}
+    reward_loc: float = 1.0
+    reward_scale: float = 2.0
+
+    @classmethod
+    def scenarios(cls) -> List[Tuple[str, Type[BaseMab], Callable[[], BaseMab], str]]:
+        """Return (case_id, mab_cls, factory, data_kind) entries covering all concrete BaseMab subclasses."""
+        cmab_base: Dict[str, Any] = {
+            "n_features": cls.n_features,
+            "hidden_dim_list": [4],
+            "update_kwargs": {"num_steps": 4, "batch_size": 6, "optimizer_kwargs": {"step_size": 5e-2}},
+            "random_seed": cls.seed,
+        }
+
+        def make_bb(cat_features: Optional[Dict[int, int]] = None) -> Dict[str, Any]:
+            kw: Dict[str, Any] = {
+                "n_features": cls.n_features,
+                "hidden_dims": [4],
+                "embedding_dim": 4,
+                "activation": "tanh",
+                "random_seed": cls.seed,
+            }
+            if cat_features:
+                kw["categorical_features"] = dict(cat_features)
+            return {"backbone": MLPBackbone.cold_start(**kw)}
+
+        return [
+            (
+                "smab_bernoulli",
+                SmabBernoulli,
+                lambda: SmabBernoulli.cold_start(action_ids=cls.actions, random_seed=cls.seed),
+                "smab_so",
+            ),
+            (
+                "smab_bernoulli_bai",
+                SmabBernoulliBAI,
+                lambda: SmabBernoulliBAI.cold_start(action_ids=cls.actions, random_seed=cls.seed),
+                "smab_so",
+            ),
+            (
+                "smab_bernoulli_cc",
+                SmabBernoulliCC,
+                lambda: SmabBernoulliCC.cold_start(action_ids_cost=cls.costs, random_seed=cls.seed),
+                "smab_so",
+            ),
+            (
+                "smab_bernoulli_dp",
+                SmabBernoulliDP,
+                lambda: SmabBernoulliDP.cold_start(action_ids_price=cls.prices, random_seed=cls.seed),
+                "smab_so",
+            ),
+            (
+                "smab_bernoulli_mo",
+                SmabBernoulliMO,
+                lambda: SmabBernoulliMO.cold_start(
+                    action_ids=cls.actions, n_objectives=cls.n_objectives, random_seed=cls.seed
+                ),
+                "smab_mo",
+            ),
+            (
+                "smab_bernoulli_mocc",
+                SmabBernoulliMOCC,
+                lambda: SmabBernoulliMOCC.cold_start(
+                    action_ids_cost=cls.costs, n_objectives=cls.n_objectives, random_seed=cls.seed
+                ),
+                "smab_mo",
+            ),
+            (
+                "smab_zooming",
+                SmabBernoulli,
+                lambda: SmabBernoulli.cold_start(
+                    quantitative_action_ids=cls.quant_actions, dimension=1, random_seed=cls.seed
+                ),
+                "smab_quant",
+            ),
+            (
+                "cmab_bernoulli",
+                CmabBernoulli,
+                lambda: CmabBernoulli.cold_start(action_ids=cls.actions, **copy.deepcopy(cmab_base)),
+                "cmab_so",
+            ),
+            (
+                "cmab_bernoulli_backbone",
+                CmabBernoulli,
+                lambda: CmabBernoulli.cold_start(action_ids=cls.actions, **make_bb(), **copy.deepcopy(cmab_base)),
+                "cmab_so",
+            ),
+            (
+                "cmab_bernoulli_backbone_cat",
+                CmabBernoulli,
+                lambda: CmabBernoulli.cold_start(
+                    action_ids=cls.actions,
+                    **make_bb(cls.cat_features),
+                    **copy.deepcopy(cmab_base),
+                ),
+                "cmab_so_cat",
+            ),
+            (
+                "cmab_bernoulli_bai",
+                CmabBernoulliBAI,
+                lambda: CmabBernoulliBAI.cold_start(action_ids=cls.actions, **make_bb(), **copy.deepcopy(cmab_base)),
+                "cmab_so",
+            ),
+            (
+                "cmab_bernoulli_cc",
+                CmabBernoulliCC,
+                lambda: CmabBernoulliCC.cold_start(action_ids_cost=cls.costs, **make_bb(), **copy.deepcopy(cmab_base)),
+                "cmab_so",
+            ),
+            (
+                "cmab_bernoulli_dp",
+                CmabBernoulliDP,
+                lambda: CmabBernoulliDP.cold_start(
+                    action_ids_price=cls.prices, **make_bb(), **copy.deepcopy(cmab_base)
+                ),
+                "cmab_so",
+            ),
+            (
+                "cmab_bernoulli_mo",
+                CmabBernoulliMO,
+                lambda: CmabBernoulliMO.cold_start(
+                    action_ids=cls.actions,
+                    n_objectives=cls.n_objectives,
+                    **make_bb(),
+                    **copy.deepcopy(cmab_base),
+                ),
+                "cmab_mo",
+            ),
+            (
+                "cmab_bernoulli_mocc",
+                CmabBernoulliMOCC,
+                lambda: CmabBernoulliMOCC.cold_start(
+                    action_ids_cost=cls.costs,
+                    n_objectives=cls.n_objectives,
+                    **make_bb(),
+                    **copy.deepcopy(cmab_base),
+                ),
+                "cmab_mo",
+            ),
+            (
+                "cmab_gaussian_backbone",
+                CmabGaussian,
+                lambda: CmabGaussian.cold_start(
+                    action_ids=cls.actions,
+                    reward_loc=cls.reward_loc,
+                    reward_scale=cls.reward_scale,
+                    **make_bb(),
+                    **copy.deepcopy(cmab_base),
+                ),
+                "cmab_gaussian",
+            ),
+            (
+                "cmab_quant_bnn",
+                CmabBernoulli,
+                lambda: CmabBernoulli.cold_start(
+                    quantitative_action_ids=cls.quant_actions,
+                    dimension=1,
+                    n_features=cls.n_features,
+                    base_model_cold_start_kwargs={
+                        "hidden_dim_list": [4],
+                        "update_kwargs": copy.deepcopy(cmab_base["update_kwargs"]),
+                        "random_seed": cls.seed,
+                    },
+                    random_seed=cls.seed,
+                ),
+                "cmab_quant",
+            ),
+        ]
+
+    @classmethod
+    def make_batch(cls, data_kind: str, rng: np.random.Generator) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Build deterministic (update_kwargs, predict_kwargs) for a given scenario kind."""
+        if data_kind == "smab_so":
+            actions = ["a1" if i % 2 == 0 else "a2" for i in range(cls.n_samples)]
+            return {"actions": actions, "rewards": rng.integers(0, 2, size=cls.n_samples).tolist()}, {
+                "n_samples": cls.n_samples
+            }
+        if data_kind == "smab_quant":
+            return {
+                "actions": ["q1"] * cls.n_samples,
+                "rewards": rng.integers(0, 2, size=cls.n_samples).tolist(),
+                "quantities": rng.uniform(0.0, 1.0, size=cls.n_samples).tolist(),
+            }, {"n_samples": cls.n_samples}
+        if data_kind == "smab_mo":
+            actions = ["a1" if i % 2 == 0 else "a2" for i in range(cls.n_samples)]
+            return {
+                "actions": actions,
+                "rewards": rng.integers(0, 2, size=(cls.n_samples, cls.n_objectives)).tolist(),
+            }, {"n_samples": cls.n_samples}
+
+        cat_feats = cls.cat_features if data_kind == "cmab_so_cat" else None
+        context = _BackboneTestHelper.make_context(rng, cls.n_samples, cls.n_features, categorical_features=cat_feats)
+        if data_kind == "cmab_quant":
+            return {
+                "actions": ["q1"] * cls.n_samples,
+                "rewards": rng.integers(0, 2, size=cls.n_samples).tolist(),
+                "context": context,
+                "quantities": rng.uniform(0.0, 1.0, size=cls.n_samples).tolist(),
+            }, {"context": context}
+
+        actions = ["a1" if i % 2 == 0 else "a2" for i in range(cls.n_samples)]
+        if data_kind == "cmab_mo":
+            rewards: Any = rng.integers(0, 2, size=(cls.n_samples, cls.n_objectives)).tolist()
+        elif data_kind == "cmab_gaussian":
+            rewards = (cls.reward_loc + context[:, 0] + rng.normal(size=cls.n_samples)).tolist()
+        else:
+            rewards = rng.integers(0, 2, size=cls.n_samples).tolist()
+        return {"actions": actions, "rewards": rewards, "context": context}, {"context": context}
+
+    @classmethod
+    def materialize_probs(cls, probs: List[Dict[ActionId, Any]]) -> List[Dict[ActionId, Any]]:
+        """Evaluate quantitative probability callables on fixed probe points for equality checks."""
+        return [
+            {aid: [val(q) for q in cls.probe_quantities] if callable(val) else val for aid, val in row.items()}
+            for row in probs
+        ]
+
+
+_IDENTITY_SCENARIOS = _IdentityScenarioHelper.scenarios()
+
+
+class TestEditModelOnTheFlyIdentity:
+    """Invariant tests: edit_model_on_the_fly(trained, cold_start) equals trained in state and next-step behavior."""
+
+    helper = _IdentityScenarioHelper
+
+    def test_identity_matrix_covers_all_concrete_mab_classes(
+        self,
+        scenarios: List[Tuple[str, Type[BaseMab], Callable[[], BaseMab], str]] = _IDENTITY_SCENARIOS,
+    ) -> None:
+        """Every concrete BaseMab subclass in pybandits must be represented in the no-op merge identity matrix."""
+        missing = _all_concrete_mab_subclasses() - {mab_cls for _, mab_cls, _, _ in scenarios}
+        assert not missing, f"Concrete BaseMab subclasses missing from identity test matrix: {missing}"
+
+    @pytest.mark.parametrize(
+        "case_id, mab_cls, factory, data_kind",
+        _IDENTITY_SCENARIOS,
+        ids=[case_id for case_id, _, _, _ in _IDENTITY_SCENARIOS],
+    )
+    def test_noop_merge_equals_trained_state_and_next_step(
+        self,
+        case_id: str,
+        mab_cls: Type[BaseMab],
+        factory: Callable[[], BaseMab],
+        data_kind: str,
+    ) -> None:
+        """edit_model_on_the_fly(trained, cold_start) matches trained in exact serialized state and next update/predict."""
+        batch_rng = np.random.default_rng(self.helper.seed)
+        batch1_update, _ = self.helper.make_batch(data_kind, batch_rng)
+        batch2_update, batch2_predict = self.helper.make_batch(data_kind, batch_rng)
+
+        trained = factory()
+        template = factory()
+        template_state = json.loads(template.get_state()[1])
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            trained.update(**batch1_update)
+        trained_state = json.loads(trained.get_state()[1])
+        assert trained_state != template_state, f"{case_id}: update did not mutate state"
+
+        merged = edit_model_on_the_fly(trained, template)
+        assert json.loads(merged.get_state()[1]) == trained_state, f"{case_id}: no-op merge altered trained state"
+
+        reloaded = mab_cls.from_state(trained.get_state()[1])
+        for aid, src_model in reloaded.actions.items():
+            dst_model = merged.actions[aid]
+            if isinstance(src_model, BaseModelMO) and isinstance(dst_model, BaseModelMO):
+                for src_obj, dst_obj in zip(src_model.models, dst_model.models):
+                    if isinstance(src_obj, BaseBayesianNeuralNetwork) and src_obj.random_seed is None:
+                        dst_obj._rng_key = src_obj._rng_key
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            reloaded.update(**batch2_update)
+            merged.update(**batch2_update)
+        assert json.loads(merged.get_state()[1]) == json.loads(reloaded.get_state()[1]), (
+            f"{case_id}: post-merge update diverged from reloaded model"
+        )
+
+        np.random.seed(self.helper.seed)
+        random.seed(self.helper.seed)
+        merged_pred = merged.predict(**batch2_predict)
+        np.random.seed(self.helper.seed)
+        random.seed(self.helper.seed)
+        reloaded_pred = reloaded.predict(**batch2_predict)
+        assert merged_pred[0] == reloaded_pred[0], f"{case_id}: post-merge predicted actions diverged"
+        assert self.helper.materialize_probs(merged_pred[1]) == self.helper.materialize_probs(reloaded_pred[1]), (
+            f"{case_id}: post-merge predicted probabilities diverged"
+        )
