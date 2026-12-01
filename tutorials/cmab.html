@@ -188,16 +188,16 @@
 <div class="output_area docutils container">
 <div class="highlight"><pre>
 X: context matrix of shape (n_samples, n_features)
-[[ 0.30382237  0.48285609  0.19743948 -0.62428564  0.27986636]
- [-0.13435401 -0.42719773  0.27606017  0.40981064 -0.3012274 ]
- [-0.24362782  0.90528502  0.25870424  0.21010271 -0.79841392]
- [ 0.82041664  0.97166954 -0.56973874 -0.85620957 -0.46644467]
- [-0.25268451 -0.14419284 -0.77155486 -0.85585158  0.85431139]
- [ 0.08151839  0.08490587  0.87700617 -0.00194386  0.42916238]
- [ 0.6848876   0.76734506 -0.68222036  0.86953582 -0.41444175]
- [-0.48897675  0.23505237 -0.64026172 -0.71632429  0.44178531]
- [-0.87710615  0.59054866 -0.05847762  0.12276532 -0.97699457]
- [-0.40854527 -0.11058153  0.59236704  0.85647974 -0.86758498]]
+[[-0.90916158  0.03349489  0.57294604  0.76703079  0.02129982]
+ [-0.12245496 -0.98794571 -0.80063618  0.46943896 -0.89263236]
+ [-0.82736141 -0.19289116 -0.61946224  0.46263888 -0.77941101]
+ [ 0.61440757 -0.08653476  0.16803617 -0.89039452  0.90015359]
+ [ 0.66827319 -0.99270619  0.45231848 -0.46299685  0.73841081]
+ [-0.51799297  0.94665106 -0.42444979  0.91673341  0.6623972 ]
+ [-0.65684626 -0.89179601 -0.94487148  0.6106092   0.18121118]
+ [ 0.13639166 -0.68825471 -0.07068839  0.63215054 -0.17171175]
+ [-0.28731809  0.68391487 -0.84648264 -0.72232032 -0.82072578]
+ [ 0.96069832 -0.61587564 -0.37308954  0.00976589  0.9998708 ]]
 </pre></div></div>
 </div>
 <div class="nbinput nblast docutils container">
@@ -254,7 +254,7 @@ X: context matrix of shape (n_samples, n_features)
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Recommended action: [&#39;a1&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a1&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a2&#39;, &#39;a2&#39;]
+Recommended action: [&#39;a1&#39;, &#39;a1&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a2&#39;, &#39;a2&#39;, &#39;a2&#39;, &#39;a1&#39;, &#39;a1&#39;, &#39;a2&#39;]
 </pre></div></div>
 </div>
 <p>Now, we observe the rewards and the context from the environment. In this example rewards and the context are randomly simulated.</p>
@@ -273,7 +273,7 @@ Recommended action: [&#39;a1&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a1&#39;, &#3
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Simulated rewards: [0, 0, 0, 0, 0, 1, 0, 1, 1, 0]
+Simulated rewards: [1, 0, 0, 0, 1, 0, 0, 1, 1, 1]
 </pre></div></div>
 </div>
 <p>Finally, we update the model providing per each action sample: (i) its context <span class="math notranslate nohighlight">\(x_t\)</span> (ii) the action <span class="math notranslate nohighlight">\(a_t\)</span> selected by the bandit, (iii) the corresponding reward <span class="math notranslate nohighlight">\(r_t\)</span>.</p>
@@ -367,9 +367,9 @@ set <code class="docutils literal notranslate"><span class="pre">fit_reward_stan
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Recommended action: [&#39;a1&#39;, &#39;a2&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a1&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a1&#39;]
-Sampled mean rewards: {&#39;a1&#39;: np.float64(0.10832409686856492), &#39;a2&#39;: np.float64(-0.2378630159232853)}
-Noise std: {&#39;a1&#39;: np.float64(0.8680683026142404), &#39;a2&#39;: np.float64(1.6248297831040581)}
+Recommended action: [&#39;a2&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a2&#39;, &#39;a1&#39;, &#39;a2&#39;, &#39;a1&#39;, &#39;a2&#39;]
+Sampled mean rewards: {&#39;a2&#39;: np.float64(0.10832409686856492), &#39;a1&#39;: np.float64(-0.2378630159232853)}
+Noise std: {&#39;a2&#39;: np.float64(0.8680683026142404), &#39;a1&#39;: np.float64(1.6248297831040581)}
 </pre></div></div>
 </div>
 <p>We now observe the (continuous) rewards of the selected actions. Here they are simulated from the true model above.</p>
@@ -389,7 +389,7 @@ Noise std: {&#39;a1&#39;: np.float64(0.8680683026142404), &#39;a2&#39;: np.float
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Simulated rewards: [ 1.48  0.11  3.34  2.88 -1.37  0.46  1.82  0.    1.78  2.64]
+Simulated rewards: [ 1.38  2.41  1.81 -0.72  3.4   2.39  2.32  2.52  1.35  0.52]
 </pre></div></div>
 </div>
 <p>Finally, we update the model providing per each sample the context <span class="math notranslate nohighlight">\(x_t\)</span>, the selected action <span class="math notranslate nohighlight">\(a_t\)</span> and the corresponding reward <span class="math notranslate nohighlight">\(r_t\)</span>.</p>
@@ -428,7 +428,7 @@ Simulated rewards: [ 1.48  0.11  3.34  2.88 -1.37  0.46  1.82  0.    1.78  2.64]
 <div class="output_area docutils container">
 <div class="highlight"><pre>
 Share of best-action recommendations: 0.94
-Sampled mean rewards (first context): {&#39;a1&#39;: np.float64(1.4765200680532347), &#39;a2&#39;: np.float64(1.3995845134888643)}
+Sampled mean rewards (first context): {&#39;a2&#39;: np.float64(1.8250167230598298), &#39;a1&#39;: np.float64(1.1410836636960964)}
 </pre></div></div>
 </div>
 </section>
