@@ -2873,6 +2873,52 @@ class TestBnnResidualConnections:
         )
         assert edit_model_on_the_fly(cur_no_res, tpl_no_res).actions[self.action_id].hidden_dim_list == tgt_hidden
 
+    def test_converted_numerical_to_categorical_does_not_recycle_dropped_unit(self) -> None:
+        """Converting a numerical column to categorical leaves the new live skip slot at template init."""
+        current = self.helper.randomize_cmab(
+            CmabBernoulli.cold_start(
+                action_ids={self.action_id},
+                n_features=3,
+                hidden_dim_list=[4],
+                use_residual_connections=True,
+                strategy=ClassicBandit(),
+            ),
+            seed=self.seed,
+        )
+        template = CmabBernoulli.cold_start(
+            action_ids={self.action_id},
+            n_features=3,
+            categorical_features={0: 2},
+            hidden_dim_list=[4],
+            use_residual_connections=True,
+            strategy=ClassicBandit(),
+        )
+        merged = edit_model_on_the_fly(current, template)
+
+        src_layers = current.actions[self.action_id].model_params.bnn_layer_params
+        tpl_layers = template.actions[self.action_id].model_params.bnn_layer_params
+        mrg_layers = merged.actions[self.action_id].model_params.bnn_layer_params
+
+        # Surviving numerical units 1, 2 shift to 0, 1; new categorical slot 2 takes template init;
+        # old zero-padded unit 3 stays at 3 (dropped unit 0 is not recycled into slot 2).
+        assert mrg_layers[0].bias.mu[0] == src_layers[0].bias.mu[1]
+        assert mrg_layers[0].bias.mu[1] == src_layers[0].bias.mu[2]
+        assert mrg_layers[0].bias.mu[2] == tpl_layers[0].bias.mu[2]
+        assert mrg_layers[0].bias.mu[3] == src_layers[0].bias.mu[3]
+        assert mrg_layers[1].weight.mu[2] == tpl_layers[1].weight.mu[2]
+
+    def test_expand_attribute_error_is_not_swallowed(self, monkeypatch: MonkeyPatch) -> None:
+        """AttributeError raised inside _expand_with_template_weights propagates out of edit_model_on_the_fly."""
+        current = CmabBernoulli.cold_start(action_ids={self.action_id}, n_features=3, strategy=ClassicBandit())
+        template = CmabBernoulli.cold_start(action_ids={self.action_id}, n_features=4, strategy=ClassicBandit())
+
+        def _raise_attr_error(*_args: Any, **_kwargs: Any) -> Any:
+            raise AttributeError("simulated reconstruction AttributeError")
+
+        monkeypatch.setattr("pybandits.transfer._expand_with_template_weights", _raise_attr_error)
+        with pytest.raises(AttributeError, match="simulated reconstruction AttributeError"):
+            edit_model_on_the_fly(current, template)
+
 
 def _all_concrete_mab_subclasses() -> Set[Type[BaseMab]]:
     """Return every concrete BaseMab subclass defined in pybandits."""

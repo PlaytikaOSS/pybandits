@@ -738,22 +738,19 @@ def _build_residual_layer_mappings(
             for i, src_i in enumerate(cur_in_map):
                 if src_i is not None:
                     out_map[i] = src_i
-            used_src = {s for s in out_map if s is not None}
-            remaining_src = [s for s in range(src_out) if s not in used_src]
 
-            # Keep any remaining old unit already sitting on a free zero-padded slot in place first.
+            # Retain only old zero-padded units (range(src_in, src_out)), keeping any already on a
+            # free zero-padded slot in place and placing displaced ones strictly into free_pad.
+            # Dropped input-coupled units (s < src_in) are not recycled onto new live skip slots.
             still_unplaced: List[int] = []
-            for s in remaining_src:
+            for s in range(src_in, src_out):
                 if s >= tgt_in and out_map[s] is None:
                     out_map[s] = s
                 else:
                     still_unplaced.append(s)
 
-            # Prioritize displaced old zero-padded units (s >= src_in) for free zero-padded target slots.
-            still_unplaced.sort(key=lambda s: s < src_in)
             free_pad = [c for c in range(tgt_in, tgt_out) if out_map[c] is None]
-            free_input = [c for c in range(tgt_in) if out_map[c] is None]
-            for pos, src_idx in zip(free_pad + free_input, still_unplaced):
+            for pos, src_idx in zip(free_pad, still_unplaced):
                 out_map[pos] = src_idx
         else:
             out_map = [c if c < src_out else None for c in range(tgt_out)]
@@ -1413,16 +1410,16 @@ def edit_model_on_the_fly(
             try:
                 current_dim = current_mab.input_dim
                 new_dim = new_mab.input_dim
-
+            except (StopIteration, AttributeError):
+                # No actions or not a CMAB with input_dim, proceed normally
+                pass
+            else:
                 if new_dim < current_dim:
                     raise ValueError(
                         f"Template MAB has fewer features ({new_dim}) than current MAB ({current_dim}). "
                         "Cannot reduce feature dimensions. Template must have same or more features."
                     )
                 current_mab, new_mab = _expand_with_template_weights(current_mab, new_mab)
-            except (StopIteration, AttributeError):
-                # No actions or not a CMAB with input_dim, proceed normally
-                pass
 
     # Merge using new_mab as template with learned state transfer from current_mab
     merged_mab = _merge_mabs(current_mab, new_mab)
