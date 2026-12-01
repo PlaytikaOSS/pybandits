@@ -2402,6 +2402,20 @@ class TestBackboneTransfer:
         with pytest.raises(ValueError, match="different shared backbones"):
             edit_model_on_the_fly(trained, trained_mixed)
 
+        # Cold overlapping arm + trained template-only arm: keep template's own backbone
+        src_only_a2_trained = self.helper.make_cmab(CmabBernoulli, seed=self.helper.default_seed + 3)
+        x_single = self.helper.make_context(rng, 2, self.helper.default_n_features)
+        src_only_a2_trained.update(context=x_single, actions=["a2", "a2"], rewards=[1, 0])
+        tpl_only_a3_trained = self.helper.make_cmab(
+            CmabBernoulli, action_ids=self.alt_actions, seed=self.helper.default_seed + 4
+        )
+        tpl_only_a3_trained.update(context=x_single, actions=["a3", "a3"], rewards=[1, 0])
+        merged_cold_overlap = edit_model_on_the_fly(src_only_a2_trained, tpl_only_a3_trained)
+        assert (
+            merged_cold_overlap.actions_manager.meta_model.backbone.weights
+            == tpl_only_a3_trained.actions_manager.meta_model.backbone.weights
+        )
+
     @given(
         extra_features=st.integers(min_value=1, max_value=4),
         with_categorical=st.booleans(),
@@ -2769,15 +2783,14 @@ class TestBnnResidualConnections:
 
 
 def _all_concrete_mab_subclasses() -> Set[Type[BaseMab]]:
-    """Return every concrete (leaf) BaseMab subclass defined in pybandits."""
+    """Return every concrete BaseMab subclass defined in pybandits."""
     discovered: Set[Type[BaseMab]] = set()
     stack: List[Type[BaseMab]] = [BaseMab]
     while stack:
         cls = stack.pop()
         subs = cls.__subclasses__()
         if (
-            not subs
-            and not inspect.isabstract(cls)
+            not inspect.isabstract(cls)
             and not cls.__name__.startswith("Base")
             and cls.__module__.startswith("pybandits.")
         ):
@@ -2845,12 +2858,18 @@ class TestTransferFieldCoverage:
     def test_all_mab_hierarchy_fields_classified(self) -> None:
         """Every Pydantic field on MAB/manager/meta-model/backbone/model classes is classified for transfer."""
         for cls, template_or_container_keys in self.expected_non_transfer_keys.items():
-            classified = (
-                set(getattr(cls, "transfer_learned_keys", ()))
-                | set(getattr(cls, "transfer_structural_keys", ()))
-                | set(getattr(cls, "transfer_extendable_keys", ()))
-                | template_or_container_keys
-            )
+            buckets = {
+                "transfer_learned_keys": set(getattr(cls, "transfer_learned_keys", ())),
+                "transfer_structural_keys": set(getattr(cls, "transfer_structural_keys", ())),
+                "transfer_extendable_keys": set(getattr(cls, "transfer_extendable_keys", ())),
+                "template_or_container_keys": template_or_container_keys,
+            }
+            bucket_items = list(buckets.items())
+            for i, (name_a, keys_a) in enumerate(bucket_items):
+                for name_b, keys_b in bucket_items[i + 1 :]:
+                    overlap = keys_a & keys_b
+                    assert not overlap, f"{cls.__name__} assigns field(s) {overlap} to both {name_a} and {name_b}."
+            classified = set().union(*buckets.values())
             actual = set(cls.model_fields.keys())
             assert actual == classified, (
                 f"{cls.__name__} has unclassified or stale transfer fields. "

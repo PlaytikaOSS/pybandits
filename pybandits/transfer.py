@@ -525,7 +525,7 @@ def _merge_mabs(
         backbones_differ = (
             source_backbone.weights != target_backbone.weights or source_backbone.biases != target_backbone.biases
         )
-        if not overlapping and has_trained_template_only:
+        if has_trained_template_only and not has_trained_overlapping:
             pass
         elif has_trained_overlapping and has_trained_template_only and backbones_differ:
             raise ValueError(
@@ -1271,8 +1271,12 @@ def edit_model_on_the_fly(
       raises ValueError if a dimension change would toggle a layer's skip connection on or off
     - Shared ``MLPBackbone``: preserves learned backbone weights/biases, applies mutable backbone
       config from template, and slot-aligns ``backbone.weights[0]`` when ``n_features`` grows
-    - New categorical feature appended to feature vector: embedding copied from template
-    - Grown cardinality (same embedding_dim): new category rows appended to embedding from template
+      (``categorical_features`` must match on the backbone; pass ``backbone_embedding_dim`` matching
+      the source width if the derived default would change)
+    - Independent BNN categorical growth — new categorical feature appended to feature vector:
+      embedding copied from template
+    - Independent BNN categorical growth — grown cardinality (same embedding_dim): new category
+      rows appended to embedding from template
     - Fewer input features: raises ValueError (cannot reduce dimensions)
     - Smaller hidden dims: raises ValueError (cannot reduce hidden dimensions)
     - Changed embedding_dim on existing categorical: raises ValueError (requires retraining)
