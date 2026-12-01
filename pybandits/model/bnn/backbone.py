@@ -104,6 +104,10 @@ class MLPBackbone(DNNMixin):
     weight_var_name: ClassVar[str] = "backbone_weight"
     bias_var_name: ClassVar[str] = "backbone_bias"
 
+    # Transfer-learning field classification (mirrors BaseModelSO; consumed by pybandits.transfer).
+    transfer_learned_keys: ClassVar[Tuple[str, ...]] = ("weights", "biases")
+    transfer_structural_keys: ClassVar[Tuple[str, ...]] = ("activation", "hidden_dims")
+
     @staticmethod
     def _as_float32_arrays(nested: List[List[float]]) -> List[np.ndarray]:
         """Convert per-layer nested lists to ``float32`` numpy arrays (JAX's default working precision)."""
