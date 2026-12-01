@@ -106,12 +106,7 @@ class MLPBackbone(DNNMixin):
 
     # Transfer-learning field classification (mirrors BaseModelSO; consumed by pybandits.transfer).
     transfer_learned_keys: ClassVar[Tuple[str, ...]] = ("weights", "biases")
-    transfer_structural_keys: ClassVar[Tuple[str, ...]] = (
-        "activation",
-        "hidden_dims",
-        "embedding_dim",
-        "categorical_features",
-    )
+    transfer_structural_keys: ClassVar[Tuple[str, ...]] = ("activation", "hidden_dims")
 
     @staticmethod
     def _as_float32_arrays(nested: List[List[float]]) -> List[np.ndarray]:

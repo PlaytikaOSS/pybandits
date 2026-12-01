@@ -2042,8 +2042,6 @@ class TestBiasCalibratedTransfer:
 _BACKBONE_STRUCTURAL_KEY_VALUES: Dict[str, Tuple[Any, Any]] = {
     "activation": ("relu", "tanh"),
     "hidden_dims": ([8], [8, 4]),
-    "embedding_dim": (4, 6),
-    "categorical_features": ({}, {1: 3}),
 }
 
 assert set(_BACKBONE_STRUCTURAL_KEY_VALUES) == set(MLPBackbone.transfer_structural_keys), (
@@ -2481,6 +2479,100 @@ class TestBackboneTransfer:
         with pytest.raises(ValueError, match="fewer features"):
             edit_model_on_the_fly(wide, narrow)
 
+    @pytest.mark.parametrize("bb_hidden_dims", [[8], []])
+    def test_backbone_default_embedding_dim_growth(self, bb_hidden_dims: List[int]) -> None:
+        """Growing n_features with omitted backbone_embedding_dim widens backbone output and heads seamlessly."""
+        rng = np.random.default_rng(self.helper.default_seed)
+        # 6 // 4 = 1 -> 9 // 4 = 2 when backbone_embedding_dim is omitted
+        current = CmabBernoulli.cold_start(
+            action_ids={"a1", "a2"},
+            n_features=6,
+            backbone_hidden_dims=bb_hidden_dims,
+            hidden_dim_list=[4],
+            update_kwargs=self.helper.default_update_kwargs,
+            random_seed=self.helper.default_seed,
+        )
+        current = self.helper.train(current, rng)
+        template = CmabBernoulli.cold_start(
+            action_ids={"a1", "a3"},
+            n_features=9,
+            backbone_hidden_dims=bb_hidden_dims,
+            hidden_dim_list=[4],
+            update_kwargs=self.helper.default_update_kwargs,
+            random_seed=self.helper.default_seed + 1,
+        )
+
+        merged = edit_model_on_the_fly(current, template)
+        src_bb = current.actions_manager.meta_model.backbone
+        mrg_bb = merged.actions_manager.meta_model.backbone
+        assert src_bb.embedding_dim == 1
+        assert mrg_bb.embedding_dim == 2
+        assert merged.actions["a1"].input_dim == 2
+
+        # Existing embedding coordinates match exactly when new numerical features are zero.
+        x_old = self.helper.make_context(rng, self.helper.default_n_samples, 6)
+        x_new = np.hstack([x_old, np.zeros((self.helper.default_n_samples, 3))])
+        np.testing.assert_allclose(mrg_bb.embed(x_new)[:, : src_bb.embedding_dim], src_bb.embed(x_old), atol=self.atol)
+
+        # Predict and subsequent update both succeed on the widened backbone and heads.
+        merged.predict(context=x_new)
+        merged.update(context=x_new[:2], actions=["a1", "a3"], rewards=[1, 0])
+
+    def test_backbone_categorical_cardinality_and_new_column_growth(self) -> None:
+        """Shared backbone supports growing existing categorical cardinality and appending new categorical columns."""
+        rng = np.random.default_rng(self.helper.default_seed)
+        src_cats = {1: 3}
+        trained = self.helper.train(
+            self.helper.make_cmab(CmabBernoulli, n_features=5, categorical_features=src_cats), rng
+        )
+        src_bb = trained.actions_manager.meta_model.backbone
+
+        # 1) Grow cardinality on existing categorical column (same n_features)
+        tpl_card = self.helper.make_cmab(CmabBernoulli, n_features=5, categorical_features={1: 5})
+        mrg_card = edit_model_on_the_fly(trained, tpl_card)
+        mrg_card_bb = mrg_card.actions_manager.meta_model.backbone
+        assert mrg_card_bb.categorical_features == {1: 5}
+        x_old = self.helper.make_context(rng, self.helper.default_n_samples, 5, categorical_features=src_cats)
+        np.testing.assert_allclose(mrg_card_bb.embed(x_old), src_bb.embed(x_old), atol=self.atol)
+
+        # 2) Append a new categorical column alongside grown n_features and grown cardinality
+        tpl_new_cat = self.helper.make_cmab(CmabBernoulli, n_features=6, categorical_features={1: 5, 5: 4})
+        mrg_new_cat = edit_model_on_the_fly(trained, tpl_new_cat)
+        mrg_new_bb = mrg_new_cat.actions_manager.meta_model.backbone
+        assert mrg_new_bb.n_features == 6
+        assert mrg_new_bb.categorical_features == {1: 5, 5: 4}
+        # Surviving rows in weights[0] keep exact learned weights; new slots come from template.
+        # Source layout: num [0, 2, 3, 4], cat1 [0..2] -> 7 rows.
+        # Target layout: num [0, 2, 3, 4], cat1 [0..4], cat5 [0..3] -> 13 rows.
+        assert mrg_new_bb.weights[0][:4] == src_bb.weights[0][:4]
+        assert mrg_new_bb.weights[0][4:7] == src_bb.weights[0][4:7]
+        assert mrg_new_bb.weights[0][7:] == tpl_new_cat.actions_manager.meta_model.backbone.weights[0][7:]
+        x_ext = self.helper.make_context(rng, 4, 6, categorical_features={1: 5, 5: 4})
+        mrg_new_cat.predict(context=x_ext)
+
+    def test_backbone_invalid_embedding_or_categorical_changes_raise(self) -> None:
+        """Shrinking embedding_dim/cardinality, removing a categorical, or converting numerical->categorical raises."""
+        # Shrinking embedding_dim
+        wide_emb = self.helper.make_cmab(CmabBernoulli, embedding_dim=6)
+        narrow_emb = self.helper.make_cmab(CmabBernoulli, embedding_dim=4)
+        with pytest.raises(ValueError, match="embedding_dim cannot shrink"):
+            edit_model_on_the_fly(wide_emb, narrow_emb)
+
+        # Shrinking categorical cardinality
+        cat4 = self.helper.make_cmab(CmabBernoulli, categorical_features={1: 4})
+        cat2 = self.helper.make_cmab(CmabBernoulli, categorical_features={1: 2})
+        with pytest.raises(ValueError, match="cardinality.*cannot shrink"):
+            edit_model_on_the_fly(cat4, cat2)
+
+        # Removing an existing categorical column
+        no_cat = self.helper.make_cmab(CmabBernoulli, categorical_features=None)
+        with pytest.raises(ValueError, match="was removed"):
+            edit_model_on_the_fly(cat4, no_cat)
+
+        # Converting an existing numerical column into a categorical column
+        with pytest.raises(ValueError, match="cannot convert existing numerical column"):
+            edit_model_on_the_fly(no_cat, cat4)
+
 
 class TestBnnResidualConnections:
     """Tests for residual skip-connection alignment, zero-pad preservation, and toggle validation."""
@@ -2836,7 +2928,7 @@ class TestTransferFieldCoverage:
         BaseMetaModel: {"actions"},
         SmabMetaModel: {"actions"},
         CmabMetaModel: {"actions", "backbone", "random_seed"},
-        MLPBackbone: {"n_features", "l2_anchoring", "lr", "random_seed"},
+        MLPBackbone: {"n_features", "embedding_dim", "categorical_features", "l2_anchoring", "lr", "random_seed"},
         BaseModelSO: set(),
         BaseBeta: {"decay_factor"},
         BetaCC: {"decay_factor", "cost"},

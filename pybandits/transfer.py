@@ -165,9 +165,12 @@ def _validate_backbone_compatibility(mab1: BaseMab, mab2: BaseMab) -> None:
 
     Checks:
     - Backbone presence/absence must match (cannot transfer between backbone and non-backbone CMABs).
-    - All structural backbone fields (``MLPBackbone.transfer_structural_keys``: ``activation``,
-      ``hidden_dims``, ``embedding_dim``, ``categorical_features``) must match.
-    - ``n_features`` cannot shrink (template must have the same or more features than source).
+    - All immutable structural backbone fields (``MLPBackbone.transfer_structural_keys``: ``activation``,
+      ``hidden_dims``) must match.
+    - ``n_features`` and ``embedding_dim`` cannot shrink.
+    - Existing ``categorical_features`` columns cannot be removed or reduced in cardinality, and
+      existing numerical columns cannot be converted into categorical columns (new categorical
+      columns may be appended at ``col >= bb1.n_features``).
 
     Raises
     ------
@@ -196,6 +199,31 @@ def _validate_backbone_compatibility(mab1: BaseMab, mab2: BaseMab) -> None:
             f"Template backbone has fewer features ({bb2.n_features}) than current backbone ({bb1.n_features}). "
             "Cannot reduce feature dimensions. Template must have same or more features."
         )
+
+    if bb2.embedding_dim < bb1.embedding_dim:
+        raise ValueError(
+            f"Cannot transfer shared backbone: embedding_dim cannot shrink "
+            f"(source: {bb1.embedding_dim}, template: {bb2.embedding_dim})."
+        )
+
+    for col, src_card in bb1.categorical_features.items():
+        if col not in bb2.categorical_features:
+            raise ValueError(
+                f"Cannot transfer shared backbone: categorical feature at column {col} was removed "
+                f"(source: {bb1.categorical_features!r}, template: {bb2.categorical_features!r})."
+            )
+        if bb2.categorical_features[col] < src_card:
+            raise ValueError(
+                f"Cannot transfer shared backbone: cardinality for categorical feature at column {col} "
+                f"cannot shrink (source: {src_card}, template: {bb2.categorical_features[col]})."
+            )
+
+    for col in bb2.categorical_features:
+        if col not in bb1.categorical_features and col < bb1.n_features:
+            raise ValueError(
+                f"Cannot transfer shared backbone: cannot convert existing numerical column {col} "
+                f"into a categorical feature (source n_features: {bb1.n_features})."
+            )
 
 
 def _validate_mab_compatibility(mab1: BaseMab, mab2: BaseMab) -> None:
@@ -1040,16 +1068,16 @@ def _expand_backbone_weights(
     current_bb_state: Dict[str, Any],
     template_bb_state: Dict[str, Any],
 ) -> None:
-    """Expand ``MLPBackbone`` layer-0 input weights in-place when ``n_features`` grows.
+    """Expand ``MLPBackbone`` input/output weights in-place when features, categories, or ``embedding_dim`` grow.
 
     Uses semantic input-slot alignment matching ``MLPBackbone._expand`` so existing numerical
-    and categorical one-hot rows stay aligned even when ``categorical_features`` is non-empty,
-    while newly added numerical feature rows are initialized from the template.
+    and categorical one-hot rows stay aligned when ``n_features`` grows, categorical cardinality
+    increases, or new categorical columns are appended. When ``embedding_dim`` grows, widens
+    the final layer's output columns and bias from the template while keeping ``embedding_dim``
+    unchanged on the intermediate source state until ``_merge_mabs`` adopts the template schema.
     """
     current_n = current_bb_state["n_features"]
     template_n = template_bb_state["n_features"]
-    if template_n <= current_n:
-        return
 
     # JSON deserialization turns dict keys into strings; normalize to int column indices.
     current_cats = {int(k): v for k, v in current_bb_state.get("categorical_features", {}).items()}
@@ -1057,15 +1085,40 @@ def _expand_backbone_weights(
 
     current_slots = _backbone_input_slots(current_n, current_cats)
     template_slots = _backbone_input_slots(template_n, template_cats)
-    current_slot_to_row = {slot: idx for idx, slot in enumerate(current_slots)}
+    current_emb_dim = len(current_bb_state["weights"][-1][0])
+    template_emb_dim = template_bb_state["embedding_dim"]
 
-    current_w0 = current_bb_state["weights"][0]
-    template_w0 = template_bb_state["weights"][0]
-    current_bb_state["weights"][0] = [
-        current_w0[current_slot_to_row[slot]] if slot in current_slot_to_row else template_w0[row_idx]
-        for row_idx, slot in enumerate(template_slots)
-    ]
-    current_bb_state["n_features"] = template_n
+    if current_slots == template_slots and template_emb_dim <= current_emb_dim:
+        return
+
+    if current_slots != template_slots:
+        current_slot_to_row = {slot: idx for idx, slot in enumerate(current_slots)}
+        current_w0 = current_bb_state["weights"][0]
+        template_w0 = template_bb_state["weights"][0]
+        w0_col_growth = len(current_bb_state["weights"]) == 1 and template_emb_dim > current_emb_dim
+        current_bb_state["weights"][0] = [
+            (
+                current_w0[current_slot_to_row[slot]] + template_w0[row_idx][current_emb_dim:]
+                if w0_col_growth
+                else current_w0[current_slot_to_row[slot]]
+            )
+            if slot in current_slot_to_row
+            else copy.deepcopy(template_w0[row_idx])
+            for row_idx, slot in enumerate(template_slots)
+        ]
+        current_bb_state["n_features"] = template_n
+        current_bb_state["categorical_features"] = copy.deepcopy(template_bb_state.get("categorical_features", {}))
+
+    if template_emb_dim > current_emb_dim:
+        if len(current_bb_state["weights"][-1][0]) < template_emb_dim:
+            template_w_last = template_bb_state["weights"][-1]
+            current_bb_state["weights"][-1] = [
+                row + template_w_last[row_idx][current_emb_dim:]
+                for row_idx, row in enumerate(current_bb_state["weights"][-1])
+            ]
+        current_bb_state["biases"][-1] = (
+            current_bb_state["biases"][-1] + template_bb_state["biases"][-1][current_emb_dim:]
+        )
 
 
 def _expand_single_bnn_action(
@@ -1169,8 +1222,9 @@ def _expand_with_template_weights(
     current_state = _get_state_dict(current_cmab)
     template_state = _get_state_dict(template_cmab)
 
-    # When a shared backbone is present, raw input-feature expansion operates on backbone.weights[0].
-    # Per-arm heads sit on backbone.embedding_dim (validated equal) and only expand if head hidden dims grew.
+    # When a shared backbone is present, raw input-feature/categorical expansion operates on
+    # backbone.weights[0] and embedding_dim growth widens weights[-1]/biases[-1]; per-arm heads
+    # sit on backbone.embedding_dim and expand below if embedding_dim or head hidden dims grew.
     if _get_backbone(current_cmab) is not None:
         _expand_backbone_weights(
             current_state["actions_manager"]["meta_model"]["backbone"],
@@ -1270,13 +1324,13 @@ def edit_model_on_the_fly(
       layer-0 slot shifts or zero-pad displacements through consecutive active residual layers;
       raises ValueError if a dimension change would toggle a layer's skip connection on or off
     - Shared ``MLPBackbone``: preserves learned backbone weights/biases, applies mutable backbone
-      config from template, and slot-aligns ``backbone.weights[0]`` when ``n_features`` grows
-      (``categorical_features`` must match on the backbone; pass ``backbone_embedding_dim`` matching
-      the source width if the derived default would change)
-    - Independent BNN categorical growth — new categorical feature appended to feature vector:
-      embedding copied from template
-    - Independent BNN categorical growth — grown cardinality (same embedding_dim): new category
-      rows appended to embedding from template
+      config from template, slot-aligns ``backbone.weights[0]`` when ``n_features`` or categorical
+      cardinalities grow or new categorical columns are appended, and widens ``weights[-1]``/``biases[-1]``
+      (plus head layer 0) when ``embedding_dim`` grows (shrinking features/cardinalities/``embedding_dim``,
+      removing categoricals, or converting existing numerical columns to categorical raises ValueError)
+    - New categorical feature appended to feature vector: embedding (or backbone one-hot block) copied from template
+    - Grown cardinality (same embedding_dim for independent BNNs, or one-hot growth for shared backbones):
+      new category rows appended from template
     - Fewer input features: raises ValueError (cannot reduce dimensions)
     - Smaller hidden dims: raises ValueError (cannot reduce hidden dimensions)
     - Changed embedding_dim on existing categorical: raises ValueError (requires retraining)
