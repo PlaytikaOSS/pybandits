@@ -285,6 +285,11 @@ class BaseBayesianNeuralNetwork(Model, DNNMixin, ABC):
         """The optax optimizer built from ``update_kwargs``, wrapped via ``optax_to_numpyro``."""
         return self._obj_optimizer
 
+    @property
+    def early_stopping_callback(self) -> Optional[EarlyStopping]:
+        """The early-stopping monitor built from ``update_kwargs.early_stopping_kwargs``, or ``None``."""
+        return self._early_stopping_callback
+
     def _prepare_context_arrays(self, context: np.ndarray) -> Tuple[np.ndarray, Dict[int, np.ndarray]]:
         """
         Split a numpy context array into numerical and categorical index arrays.
