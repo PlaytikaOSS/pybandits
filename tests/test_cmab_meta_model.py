@@ -22,7 +22,8 @@
 """Unit tests for the unified joint-VI cMAB engine: MLPBackbone + CmabMetaModel."""
 
 import itertools
-from typing import List, Optional, Set
+from typing import Any, List, Optional, Set, Tuple
+from unittest.mock import patch
 
 import jax.numpy as jnp
 import numpy as np
@@ -33,7 +34,9 @@ from hypothesis import strategies as st
 from pybandits.base import ActionId
 from pybandits.meta_model import CmabMetaModelMO, CmabMetaModelSO
 from pybandits.model import BayesianNeuralNetwork, PosteriorInflationScope
+from pybandits.model.bnn._svi import run_svi_epochs
 from pybandits.model.bnn.backbone import MLPBackbone
+from pybandits.model.bnn.config import EarlyStopping
 
 # Shared strategies for the backbone's architecture and its configuration knobs (the ones that must
 # survive reset / serialization and be reachable as ``backbone_``-prefixed cold-start kwargs). Used by
@@ -268,6 +271,13 @@ class TestCmabMetaModel:
     # decay_factor forgetting: each update after the first widens the head posterior by 1 / decay_factor.
     decay_factor = 0.5
     n_decay_updates = 3
+    # early stopping: loose tolerance guarantees every epoch change is below threshold, so training
+    # must stop after ``early_stopping_patience + 1`` epochs (< ``num_steps``) on every update.
+    early_stopping_patience = 2
+    early_stopping_loose_tolerance = 1e9
+    early_stopping_diff_type = "absolute"
+    n_early_stopping_updates = 2
+    run_svi_epochs_target = "pybandits.model.bnn._svi.run_svi_epochs"
     first_fit_inflation = 2.5
     selective_inflation = 1.5
     scope_last_layer: PosteriorInflationScope = "last_layer"
@@ -462,6 +472,45 @@ class TestCmabMetaModel:
         # Halfway between no inflation (ratio 1) and full inflation (1 / decay_factor).
         min_ratio = (1 + 1 / self.decay_factor) / 2
         assert all(later / earlier > min_ratio for earlier, later in zip(sigmas, sigmas[1:]))
+
+    @pytest.mark.parametrize("with_backbone", [False, True])
+    def test_update_honours_early_stopping_with_and_without_backbone(
+        self, with_backbone: bool, rng: np.random.Generator
+    ) -> None:
+        """``early_stopping_kwargs`` halts SVI early and resets across updates with and without a backbone."""
+        early_stopping_kwargs = {
+            "patience": self.early_stopping_patience,
+            "tolerance": self.early_stopping_loose_tolerance,
+            "diff_type": self.early_stopping_diff_type,
+        }
+        meta = self._build_meta(
+            with_backbone=with_backbone,
+            head_kwargs={
+                "update_kwargs": {
+                    "num_steps": self.num_steps,
+                    "early_stopping_kwargs": early_stopping_kwargs,
+                }
+            },
+        )
+        expected_steps = self.early_stopping_patience + 1
+        assert expected_steps < self.num_steps
+
+        recorded_runs: List[Tuple[Optional[Any], int]] = []
+
+        def _spy_run_svi_epochs(*args: Any, **kwargs: Any) -> Tuple[Any, np.ndarray]:
+            final_state, approx_history = run_svi_epochs(*args, **kwargs)
+            recorded_runs.append((kwargs.get("early_stopping_callback"), len(approx_history)))
+            return final_state, approx_history
+
+        with patch(self.run_svi_epochs_target, side_effect=_spy_run_svi_epochs):
+            for _ in range(self.n_early_stopping_updates):
+                meta.update(*self._balanced_batch(rng))
+
+        expected_calls = self.n_early_stopping_updates * (1 if with_backbone else len(self.action_ids))
+        assert len(recorded_runs) == expected_calls
+        for callback, steps_run in recorded_runs:
+            assert isinstance(callback, EarlyStopping)
+            assert steps_run == expected_steps
 
     @pytest.mark.parametrize("with_backbone", [False, True])
     @pytest.mark.parametrize("scope", ["all", "last_layer", "weights_only"])
