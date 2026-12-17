@@ -521,6 +521,9 @@ class CmabMetaModel(BaseMetaModel, Generic[CmabHeadType]):
             representative_bnn.compute_epoch_steps(n_samples)
         )
         loss = TraceMeanField_ELBO(num_particles=resolved_kwargs["num_particles"])
+        early_stopping_callback = representative_bnn.early_stopping_callback
+        if early_stopping_callback is not None:
+            early_stopping_callback.reset()
 
         svi, params, _history, self._rng_key = run_svi(
             model=model,
@@ -531,6 +534,7 @@ class CmabMetaModel(BaseMetaModel, Generic[CmabHeadType]):
             model_args=model_args,
             epoch_factor_arrays=epoch_factor_arrays,
             restore_best=resolved_kwargs.get("restore_best_svi_state", True),
+            early_stopping_callback=early_stopping_callback,
             desc=self._svi_desc,
         )
         site_mu, site_sigma = representative_bnn.extract_advi_params(params)
